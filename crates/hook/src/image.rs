@@ -83,18 +83,29 @@ pub(crate) fn alloc_exec(at: usize, len: usize) -> Option<usize> {
    (page != libc::MAP_FAILED).then_some(page as usize)
 }
 
-/// Releases a mapping [`alloc_exec`] made at the wrong place.
+/// Releases a mapping [`alloc_exec`] allocated.
 #[cfg(all(windows, target_arch = "x86_64"))]
-const fn free_exec(_: usize, _: usize) {
-   // `VirtualAlloc` at an address places the memory there or fails.
+fn free_exec(addr: usize, _len: usize) {
+   // SAFETY: releases an unused mapping `alloc_exec` allocated.
+   unsafe { win32::VirtualFree(addr as *mut c_void, 0, win32::MEM_RELEASE) };
 }
 
-/// Releases a mapping [`alloc_exec`] made at the wrong place: the kernel takes
-/// the address as a hint and maps elsewhere when it is taken.
+/// Releases a mapping [`alloc_exec`] allocated.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn free_exec(addr: usize, len: usize) {
    // SAFETY: unmaps the fresh mapping nothing else uses.
    unsafe { libc::munmap(addr as *mut c_void, len) };
+}
+
+/// Flushes the instruction cache over `[addr, addr + len)` after code writes,
+/// required under Windows-on-ARM64 x64 emulation.
+#[cfg(windows)]
+fn flush_icache(addr: usize, len: usize) {
+   // SAFETY: `GetCurrentProcess` returns a valid pseudo-handle and the written
+   // range is mapped.
+   unsafe {
+      win32::FlushInstructionCache(win32::GetCurrentProcess(), addr as *const c_void, len);
+   }
 }
 
 const NT_GNU_BUILD_ID: u32 = 3;
@@ -413,6 +424,9 @@ impl Image<'static> {
          .collect::<Vec<usize>>();
       pages.sort_unstable();
       pages.dedup();
+      let _serial = PROTECT
+         .lock()
+         .unwrap_or_else(std::sync::PoisonError::into_inner);
       let restore = pages
          .iter()
          .map(|&page| {
@@ -422,12 +436,12 @@ impl Image<'static> {
          })
          .collect::<Result<Vec<_>, _>>()?;
       if restore.iter().any(|&(_, prot)| prot & libc::PROT_EXEC != 0) {
-         // SAFETY: forwarded from the caller, and `restore` holds each slot's
-         // page.
+         // SAFETY: forwarded from the caller, `PROTECT` is held, and `restore`
+         // holds each slot's page.
          return unsafe { swap_code(writes, page_size, &restore) };
       }
-      // SAFETY: forwarded from the caller, and `restore` holds each slot's
-      // page.
+      // SAFETY: forwarded from the caller, `PROTECT` is held, and `restore`
+      // holds each slot's page.
       unsafe { swap_protected(writes, page_size, &restore) }
    }
 }
@@ -439,8 +453,8 @@ impl Image<'static> {
 ///
 /// # Safety
 ///
-/// As [`swap_protected`], and no thread runs code on these pages until this
-/// returns, since they are not executable meanwhile.
+/// As [`swap_protected`], the caller holds [`PROTECT`], and no thread runs code
+/// on these pages until this returns, since they are not executable meanwhile.
 #[cfg(target_vendor = "apple")]
 unsafe fn swap_code(
    writes: &[(usize, usize)],
@@ -464,9 +478,6 @@ unsafe fn swap_code(
       }
    };
 
-   let _serial = PROTECT
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
    for (done, &(page, _)) in restore.iter().enumerate() {
       if let Err(err) = protect(page, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) {
          for &(page, prot) in &restore[..done] {
@@ -545,8 +556,8 @@ fn region_protection(addr: usize) -> Option<c_int> {
 ///
 /// # Safety
 ///
-/// Every slot is a pointer-aligned word on one of the pages in `restore`, and
-/// code that reads it accepts either value.
+/// Every slot is a pointer-aligned word on one of the pages in `restore`, the
+/// caller holds [`PROTECT`], and code that reads it accepts either value.
 #[cfg(unix)]
 unsafe fn swap_protected(
    writes: &[(usize, usize)],
@@ -565,9 +576,6 @@ unsafe fn swap_protected(
       }
    };
 
-   let _serial = PROTECT
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
    for (done, &(page, prot)) in restore.iter().enumerate() {
       if let Err(err) = protect(page, prot | libc::PROT_WRITE) {
          for &(page, prot) in &restore[..done] {
@@ -712,6 +720,9 @@ pub unsafe fn swap_words(writes: &[(usize, usize)]) -> Result<Vec<usize>, crate:
    pages.sort_unstable();
    pages.dedup();
 
+   let _serial = PROTECT
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
    let maps = std::fs::read_to_string("/proc/self/maps")
       .map_err(|source| crate::Error::Protect { addr: 0, source })?;
    let restore = pages
@@ -723,7 +734,8 @@ pub unsafe fn swap_words(writes: &[(usize, usize)]) -> Result<Vec<usize>, crate:
             addr: pages.first().copied().unwrap_or(0),
          }
       })?;
-   // SAFETY: forwarded from the caller, and `restore` holds each slot's page.
+   // SAFETY: forwarded from the caller, `PROTECT` is held, and `restore` holds
+   // each slot's page.
    unsafe { swap_protected(writes, page_size, &restore) }
 }
 
@@ -755,6 +767,8 @@ pub(crate) mod win32 {
 
    pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
    pub const MEM_COMMIT_RESERVE: u32 = 0x3000;
+   #[cfg(target_arch = "x86_64")]
+   pub const MEM_RELEASE: u32 = 0x8000;
    pub const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
    pub const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
    pub const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
@@ -769,6 +783,7 @@ pub(crate) mod win32 {
    #[link(name = "kernel32")]
    unsafe extern "system" {
       pub fn GetCurrentProcess() -> *mut c_void;
+      pub fn FlushInstructionCache(process: *mut c_void, base: *const c_void, size: usize) -> i32;
       pub fn ReadProcessMemory(
          process: *mut c_void,
          addr: *const c_void,
@@ -779,6 +794,8 @@ pub(crate) mod win32 {
       pub fn GetSystemInfo(info: *mut SystemInfo);
       pub fn VirtualAlloc(addr: *const c_void, size: usize, kind: u32, protect: u32)
       -> *mut c_void;
+      #[cfg(target_arch = "x86_64")]
+      pub fn VirtualFree(addr: *mut c_void, size: usize, kind: u32) -> i32;
       pub fn VirtualProtect(
          addr: *mut c_void,
          size: usize,
@@ -1043,15 +1060,19 @@ impl Image<'static> {
          writes.push((word, usize::from_le_bytes(current)));
       }
       // SAFETY: aligned words in this module, under the caller's guarantee.
-      unsafe { self.swap_words(&writes) }.map(drop)
+      unsafe { self.swap_words(&writes) }?;
+      #[cfg(windows)]
+      flush_icache(addr, bytes.len());
+      Ok(())
    }
 
    /// Sends calls to the function at `addr` to `detour` with an absolute jump
    /// over its first `prologue_len` bytes, and returns a trampoline that runs
    /// those bytes and jumps back past them: the detour calls the trampoline to
    /// reach the original. The detour can run as soon as the jump is written,
-   /// before this returns, so hook from `DllMain` or make it cope with a
-   /// trampoline not stored yet.
+   /// before this returns, so hook from `DllMain`, use
+   /// [`Self::hook_entry_with`] to publish the trampoline before patching, or
+   /// make it cope with a trampoline not stored yet.
    ///
    /// `prologue` must match at `addr`, cover whole instructions with no
    /// RIP-relative operands, and span at least the jump's 14 bytes, so the
@@ -1068,6 +1089,27 @@ impl Image<'static> {
       prologue: Pattern,
       prologue_len: usize,
       detour: usize,
+   ) -> Result<usize, crate::Error> {
+      // SAFETY: forwarded from the caller.
+      unsafe { self.hook_entry_with(addr, prologue, prologue_len, detour, |_| {}) }
+   }
+
+   /// Like [`Self::hook_entry`], invoking `before_patch(trampoline)` after the
+   /// trampoline is populated and flushed and before the jump at `addr` is
+   /// written. Releases the trampoline mapping if writing the jump fails.
+   ///
+   /// # Safety
+   ///
+   /// `detour` has the function's exact ABI, and no thread runs the
+   /// function's first bytes while they are written.
+   #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+   pub unsafe fn hook_entry_with(
+      &self,
+      addr: usize,
+      prologue: Pattern,
+      prologue_len: usize,
+      detour: usize,
+      before_patch: impl FnOnce(usize),
    ) -> Result<usize, crate::Error> {
       let refuse = |message: &str| {
          crate::Error::Attach {
@@ -1093,8 +1135,14 @@ impl Image<'static> {
          alloc_exec(0, code.len()).ok_or_else(|| refuse("no memory for the trampoline"))?;
       // SAFETY: `trampoline` holds `code.len()` writable bytes.
       unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), trampoline as *mut u8, code.len()) };
+      #[cfg(windows)]
+      flush_icache(trampoline, code.len());
+      before_patch(trampoline);
       // SAFETY: forwarded from the caller.
-      unsafe { self.write_code(addr, &absolute_jump(detour)) }?;
+      if let Err(err) = unsafe { self.write_code(addr, &absolute_jump(detour)) } {
+         free_exec(trampoline, code.len());
+         return Err(err);
+      }
       Ok(trampoline)
    }
 
@@ -1191,12 +1239,20 @@ impl Image<'static> {
          .ok_or_else(|| refuse("no memory within reach of the call"))?;
       // SAFETY: `island` holds `code.len()` writable bytes.
       unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), island as *mut u8, code.len()) };
-      let rel = rel_to(island).ok_or_else(|| refuse("the island is out of reach"))?;
+      #[cfg(windows)]
+      flush_icache(island, code.len());
+      let Some(rel) = rel_to(island) else {
+         free_exec(island, code.len());
+         return Err(refuse("the island is out of reach"));
+      };
       let mut patch = vec![CALL];
       patch.extend(rel.to_le_bytes());
       patch.resize(len, NOP);
       // SAFETY: forwarded from the caller.
-      unsafe { self.write_code(site, &patch) }?;
+      if let Err(err) = unsafe { self.write_code(site, &patch) } {
+         free_exec(island, code.len());
+         return Err(err);
+      }
       Ok(target)
    }
 }
@@ -1907,6 +1963,122 @@ mod tests {
       assert_eq!(image.function_bounds(0x2010), Some((0x2000, 0x2080)));
       assert_eq!(image.function_bounds(0x2080), None);
       assert_eq!(image.function_containing(0x2080), Some(0x2000));
+   }
+
+   #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+   #[test]
+   fn hook_entry_with_publishes_trampoline_before_patching() {
+      static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+      extern "C" fn detour() -> u32 {
+         // SAFETY: `ORIGINAL` holds the trampoline created by `hook_entry_with`.
+         let orig = unsafe {
+            std::mem::transmute::<usize, extern "C" fn() -> u32>(ORIGINAL.load(Ordering::Acquire))
+         };
+         orig() + 100
+      }
+
+      // 14 `nop`s (relocatable prologue) + `mov eax, 42; ret` + 4 `nop`s (24B, word-aligned).
+      let mut body = [0x90u8; 24];
+      body[14..20].copy_from_slice(&[0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3]);
+
+      let page = alloc_exec(0, 4096).expect("alloc_exec");
+      // SAFETY: `page` has 4096 writable executable bytes.
+      unsafe { std::ptr::copy_nonoverlapping(body.as_ptr(), page as *mut u8, body.len()) };
+      #[cfg(windows)]
+      flush_icache(page, body.len());
+
+      let image = Image {
+         path:            String::new(),
+         build_id:        None,
+         segments:        vec![Segment {
+            addr:       page,
+            bytes:      Cow::Owned(body.to_vec()),
+            executable: true,
+            writable:   false,
+         }],
+         eh_frame_hdr:    None,
+         arm_exidx:       None,
+         pdata:           None,
+         pointer_width:   8,
+         function_starts: None,
+      };
+      let pattern = Pattern::new("90 90 90 90 90 90 90 90 90 90 90 90 90 90");
+      ORIGINAL.store(0, Ordering::Release);
+      let mut published_before_patch = false;
+      let before_patch = |trampoline: usize| {
+         // SAFETY: `page` is mapped and readable.
+         let first_byte = unsafe { *(page as *const u8) };
+         assert_eq!(first_byte, 0x90, "jump must not be written yet");
+         // SAFETY: `trampoline` runs the displaced nops and jumps back to `mov eax, 42; ret`.
+         let call_orig =
+            unsafe { std::mem::transmute::<usize, extern "C" fn() -> u32>(trampoline) };
+         assert_eq!(call_orig(), 42);
+         ORIGINAL.store(trampoline, Ordering::Release);
+         published_before_patch = true;
+      };
+      // SAFETY: `page` is private test code with no concurrent callers, and `detour` matches ABI.
+      let trampoline = unsafe {
+         image.hook_entry_with(
+            page,
+            pattern,
+            ABSOLUTE_JUMP_LEN,
+            detour as *const () as usize,
+            before_patch,
+         )
+      }
+      .expect("hook_entry_with");
+      assert!(published_before_patch);
+      // SAFETY: `page` is mapped and now starts with `FF 25`.
+      assert_eq!(unsafe { *(page as *const u8) }, 0xFF);
+      // SAFETY: `page` jumps to `detour`, which calls `trampoline` and returns `u32`.
+      let hooked = unsafe { std::mem::transmute::<usize, extern "C" fn() -> u32>(page) };
+      assert_eq!(hooked(), 142);
+
+      ORIGINAL.store(0, Ordering::Release);
+      free_exec(trampoline, ABSOLUTE_JUMP_LEN * 2);
+      free_exec(page, 4096);
+   }
+
+   #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+   #[test]
+   fn hook_entry_with_frees_trampoline_when_write_code_fails() {
+      let page = alloc_exec(0, 4096).expect("alloc_exec");
+      let body = [0x90u8; ABSOLUTE_JUMP_LEN];
+      // SAFETY: `page` has 4096 writable bytes.
+      unsafe { std::ptr::copy_nonoverlapping(body.as_ptr(), page as *mut u8, body.len()) };
+
+      // Segment ends at `page + 14`, so `read(page, 14)` succeeds while
+      // `write_code` fails trying to read the 8-byte word at `page + 8..page + 16`.
+      let image = Image {
+         path:            String::new(),
+         build_id:        None,
+         segments:        vec![Segment {
+            addr:       page,
+            bytes:      Cow::Owned(body.to_vec()),
+            executable: true,
+            writable:   false,
+         }],
+         eh_frame_hdr:    None,
+         arm_exidx:       None,
+         pdata:           None,
+         pointer_width:   8,
+         function_starts: None,
+      };
+      let pattern = Pattern::new("90 90 90 90 90 90 90 90 90 90 90 90 90 90");
+      let mut seen = 0usize;
+      // SAFETY: `write_code` fails before writing to `page`.
+      let err = unsafe {
+         image.hook_entry_with(page, pattern, ABSOLUTE_JUMP_LEN, 0x1234, |trampoline| {
+            seen = trampoline;
+         })
+      }
+      .expect_err("short segment must fail write_code");
+      assert!(seen != 0);
+      assert!(matches!(err, crate::Error::Unmapped { .. }));
+      // SAFETY: `page` is mapped and untouched.
+      assert_eq!(unsafe { *(page as *const u8) }, 0x90);
+      free_exec(page, 4096);
    }
 }
 

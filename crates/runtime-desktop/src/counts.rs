@@ -25,7 +25,6 @@ use phoenix_sigs::{
    desktop::{
       self,
       FRIENDS_BADGE,
-      HookPoint,
       MESSAGE_REQUESTS_BADGE,
    },
 };
@@ -87,7 +86,9 @@ pub fn install(image: &Image<'static>) {
    for (index, &func) in found.badges.iter().take(BADGES).enumerate() {
       // SAFETY: runs before Discord's threads, and the detour has the badge's
       // ABI.
-      if let Some(original) = unsafe { hook(image, Ok(func), BADGE_DETOURS[index] as usize) } {
+      if let Some(original) =
+         unsafe { hook(image, Ok(func), BADGE_DETOURS[index] as usize, |_| {}) }
+      {
          // SAFETY: the trampoline replays the displaced instructions and
          // continues in the badge.
          let _ = BADGE[index].set(unsafe { std::mem::transmute::<usize, BadgeFn>(original) });
@@ -99,47 +100,44 @@ pub fn install(image: &Image<'static>) {
          image,
          Ok(found.friend_requests),
          friend_requests as *const () as usize,
+         |_| {},
       )
    } {
       // SAFETY: as above, continuing in the count.
       let _ = FRIEND_REQUESTS.set(unsafe { std::mem::transmute::<usize, CountFn>(original) });
    }
    // SAFETY: as above, for the count's ABI.
-   if let Some(original) = unsafe { hook(image, home, home_count as *const () as usize) } {
+   if let Some(original) = unsafe { hook(image, home, home_count as *const () as usize, |_| {}) } {
       // SAFETY: as above, continuing in the Home button's count.
       let _ = HOME_COUNT.set(unsafe { std::mem::transmute::<usize, CountFn>(original) });
    }
    // SAFETY: as above, the shim keeps the Home badge's registers.
-   if let Some(original) = unsafe { hook(image, home_state, home_badge_shim as *const () as usize) }
-   {
-      HOME_BADGE.store(original, Ordering::Release);
-   }
+   let _ = unsafe {
+      hook(
+         image,
+         home_state,
+         home_badge_shim as *const () as usize,
+         |original| HOME_BADGE.store(original.unwrap_or(0), Ordering::Release),
+      )
+   };
 }
 
 /// Sends `func` to `detour` and returns what runs the original.
 ///
 /// # Safety
 ///
-/// As for [`Image::hook_entry`] and [`Image::swap_words`].
-unsafe fn hook(image: &Image<'static>, func: Found<usize>, detour: usize) -> Option<usize> {
+/// As for [`crate::attach_hook_point`].
+unsafe fn hook(
+   image: &Image<'static>,
+   func: Found<usize>,
+   detour: usize,
+   publish: impl FnMut(Option<usize>),
+) -> Option<usize> {
    let hooked = func.and_then(|func| {
-      let original = match desktop::hook_point(image, func)? {
-         // SAFETY: forwarded from the caller.
-         HookPoint::Entry(prologue) => unsafe {
-            image.hook_entry(func, prologue.pattern, prologue.len, detour)
-         },
-         HookPoint::Slots(slots) => {
-            let writes = slots
-               .iter()
-               .map(|&slot| (slot, detour))
-               .collect::<Vec<(usize, usize)>>();
-            // SAFETY: forwarded from the caller.
-            unsafe { image.swap_words(&writes) }.map(|_| func)
-         },
-      };
-      original
-         .map(|original| (func, original))
-         .map_err(|err| format!("{func:#x}: {err}"))
+      let point = desktop::hook_point(image, func)?;
+      // SAFETY: forwarded from the caller.
+      let original = unsafe { crate::attach_hook_point(image, func, &point, detour, publish) }?;
+      Ok((func, original))
    });
    match hooked {
       Ok((func, trampoline)) => {

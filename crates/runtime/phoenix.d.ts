@@ -1401,6 +1401,14 @@ declare namespace Phoenix {
     update(patch: ButtonPatch): void;
   }
 
+  type CallIdleKind = "dmCall" | "guildAfk";
+
+  interface DisableCallIdle {
+    (kind: CallIdleKind): Remover;
+    /// Frozen list of call-idle kinds whose hooks installed on this build.
+    readonly supported: readonly CallIdleKind[];
+  }
+
   interface PageButton {
     label: string;
     /// A `res://` drawable URI, or a message action accessibility id to borrow its icon.
@@ -1517,6 +1525,12 @@ declare namespace Phoenix {
     /// Message Requests row) until the returned function runs. The requests themselves stay
     /// listed. Desktop only.
     hideCount?(count: "friendRequests" | "messageRequests"): Remover;
+    /// Suppresses Desktop Phoenix's DM call 3-minute solo idle disconnect (`"dmCall"`) or guild
+    /// voice AFK channel move and AFK disconnect (`"guildAfk"`) until the returned function runs.
+    /// Available on Windows and Linux x86-64 builds when at least one kind's hooks installed
+    /// (`undefined` when unavailable). Check `disableCallIdle.supported` for per-kind availability;
+    /// calling with a kind whose hooks are unavailable on the current build throws.
+    disableCallIdle?: DisableCallIdle;
     /// Collapses the channel sidebar to the server rail until the returned function runs, the
     /// way Discord's member list toggle hides members. The width the user dragged it to comes
     /// back on restore. Available on Windows Desktop Phoenix builds with a recognized sidebar.

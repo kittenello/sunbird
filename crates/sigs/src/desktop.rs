@@ -1040,6 +1040,7 @@ pub fn entry_prologue(image: &Image<'_>, func: usize) -> Found<Prologue> {
       if !phoenix_hook::x86::relocatable(&head[..len], func) {
          return Err(format!("{func:#x} opens with code that cannot move"));
       }
+      check_prologue_bounds(image, func, len)?;
       let hex = head[..len]
          .iter()
          .map(|byte| format!("{byte:02X}"))
@@ -1049,6 +1050,47 @@ pub fn entry_prologue(image: &Image<'_>, func: usize) -> Found<Prologue> {
       return Ok(Prologue { pattern, len });
    }
    Err(format!("{func:#x} opens with less than a jump's bytes"))
+}
+
+/// Rejects a prologue that overruns its function or has an internal branch
+/// landing inside the overwritten bytes `[func + 1, func + len)`.
+fn check_prologue_bounds(image: &Image<'_>, func: usize, len: usize) -> Found<()> {
+   let Some((start, end)) = image.function_bounds(func) else {
+      return Ok(());
+   };
+   if start != func {
+      return Err(format!("{func:#x} is not a function start"));
+   }
+   if end - start < len {
+      return Err(format!("{func:#x} is shorter than the displaced prologue"));
+   }
+   let code = image
+      .read(start, end - start)
+      .ok_or_else(|| format!("{func:#x} unwind bounds are unmapped"))?;
+   let interior = func + 1..func + len;
+   let mut decoder =
+      iced_x86::Decoder::with_ip(64, code, start as u64, iced_x86::DecoderOptions::NONE);
+   let mut instruction = iced_x86::Instruction::default();
+   while decoder.can_decode() {
+      decoder.decode_out(&mut instruction);
+      if instruction.is_invalid() {
+         break;
+      }
+      if matches!(
+         instruction.flow_control(),
+         iced_x86::FlowControl::ConditionalBranch
+            | iced_x86::FlowControl::UnconditionalBranch
+            | iced_x86::FlowControl::Call
+      ) && let Ok(target) = usize::try_from(instruction.near_branch_target())
+         && interior.contains(&target)
+      {
+         return Err(format!(
+            "{func:#x} branches into its opening {len} bytes at {:#x}",
+            instruction.ip()
+         ));
+      }
+   }
+   Ok(())
 }
 
 /// How the runtime sends a function's calls to a detour.
@@ -5016,5 +5058,111 @@ mod tests {
       assert_eq!(slot_of("[rsp]", "rsp"), Some(0));
       assert_eq!(slot_of("[rsp+8]", "rbp"), None);
       assert_eq!(slot_of("[rsp+rax]", "rsp"), None);
+   }
+
+   #[test]
+   fn entry_prologue_rejects_internal_branch_and_short_function() {
+      use std::borrow::Cow;
+
+      use phoenix_hook::image::Segment;
+
+      const TEXT: usize = 0x1000_0000;
+      const RDATA: usize = 0x1001_0000;
+
+      // 19-byte clean prologue: 8 pushes + `sub rsp, 0x138` + `ret`.
+      let clean_prologue: [u8; 19] = [
+         0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC,
+         0x38, 0x01, 0x00, 0x00,
+      ];
+
+      let mut text = vec![0x90u8; 0x200];
+      let mut rdata = vec![0u8; 0x100];
+
+      // Func 0 at +0x00: clean prologue + `ret` (length 0x20).
+      text[0x00..0x13].copy_from_slice(&clean_prologue);
+      text[0x13] = 0xC3;
+
+      // Func 1 at +0x40: clean prologue + `jne +0x41` (jumps into `func + 1`).
+      text[0x40..0x53].copy_from_slice(&clean_prologue);
+      // At +0x53: `jne rel8` (75 EC => next IP is +0x55, target = +0x55 - 0x14 = +0x41).
+      text[0x53..0x55].copy_from_slice(&[0x75, 0xEC]);
+      text[0x55] = 0xC3;
+
+      // Func 2 at +0x80: clean prologue + `jmp +0x80` (self tail-recursion to `func`, allowed).
+      text[0x80..0x93].copy_from_slice(&clean_prologue);
+      // At +0x93: `jmp rel8` (EB EB => next IP is +0x95, target = +0x95 - 0x15 = +0x80).
+      text[0x93..0x95].copy_from_slice(&[0xEB, 0xEB]);
+      text[0x95] = 0xC3;
+
+      // Func 3 at +0xC0: 14-byte function whose displaced prologue spans 19 bytes (too short).
+      text[0xC0..0xD3].copy_from_slice(&clean_prologue);
+
+      // Func 4 at +0x100: corrupt `.pdata` entry extending past `.text` end (0x200).
+      text[0x100..0x113].copy_from_slice(&clean_prologue);
+      text[0x113] = 0xC3;
+
+      let pdata_entries: [(u32, u32); 5] = [
+         (0x00, 0x20),
+         (0x40, 0x60),
+         (0x80, 0xA0),
+         (0xC0, 0xCE),
+         (0x100, 0x240),
+      ];
+      for (idx, &(start, end)) in pdata_entries.iter().enumerate() {
+         let off = idx * 12;
+         rdata[off..off + 4].copy_from_slice(&start.to_le_bytes());
+         rdata[off + 4..off + 8].copy_from_slice(&end.to_le_bytes());
+      }
+
+      let image = Image {
+         path:            "Discord.exe".to_owned(),
+         build_id:        None,
+         segments:        vec![
+            Segment {
+               addr:       TEXT,
+               bytes:      Cow::Borrowed(&text),
+               executable: true,
+               writable:   false,
+            },
+            Segment {
+               addr:       RDATA,
+               bytes:      Cow::Borrowed(&rdata),
+               executable: false,
+               writable:   false,
+            },
+         ],
+         eh_frame_hdr:    None,
+         arm_exidx:       None,
+         pdata:           Some((TEXT, RDATA, pdata_entries.len() * 12)),
+         pointer_width:   8,
+         function_starts: None,
+      };
+
+      assert_eq!(entry_prologue(&image, TEXT).map(|p| p.len), Ok(19));
+      let branch_err = entry_prologue(&image, TEXT + 0x40)
+         .expect_err("must reject branch into prologue interior");
+      assert!(
+         branch_err.contains("branches into its opening"),
+         "unexpected error: {branch_err}"
+      );
+      assert_eq!(entry_prologue(&image, TEXT + 0x80).map(|p| p.len), Ok(19));
+      let short_err = entry_prologue(&image, TEXT + 0xC0)
+         .expect_err("must reject function shorter than displaced prologue");
+      assert!(
+         short_err.contains("shorter than the displaced prologue"),
+         "unexpected error: {short_err}"
+      );
+      let unmapped_err = entry_prologue(&image, TEXT + 0x100)
+         .expect_err("must fail closed when unwind bounds exceed mapped segment");
+      assert!(
+         unmapped_err.contains("unwind bounds are unmapped"),
+         "unexpected error: {unmapped_err}"
+      );
+      let mid_err = entry_prologue(&image, TEXT + 1)
+         .expect_err("must reject non-start address inside function");
+      assert!(
+         mid_err.contains("not a function start"),
+         "unexpected error: {mid_err}"
+      );
    }
 }

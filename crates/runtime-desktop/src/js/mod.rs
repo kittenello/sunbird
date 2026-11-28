@@ -17,10 +17,16 @@ use rquickjs::{
    JsLifetime,
 };
 
-#[cfg(target_arch = "x86_64")]
-use crate::counts::{
-   self,
-   Count,
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
+use crate::{
+   call_idle::{
+      self,
+      IdleKind,
+   },
+   counts::{
+      self,
+      Count,
+   },
 };
 use crate::{
    accessories,
@@ -69,8 +75,11 @@ pub struct Desktop<'js> {
    /// `phoenix.ui.addShortcut` handlers by id and plugin.
    pub shortcuts:      RefCell<Vec<(u64, String, Shortcut, Function<'js>)>>,
    /// `phoenix.ui.hideCount` holds by id and plugin.
-   #[cfg(target_arch = "x86_64")]
+   #[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
    pub hidden_counts:  RefCell<Vec<(u64, String, Count)>>,
+   /// `phoenix.ui.disableCallIdle` holds by id and plugin.
+   #[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
+   pub call_idle:      RefCell<Vec<(u64, String, IdleKind)>>,
 }
 
 impl<'js> Desktop<'js> {
@@ -89,9 +98,9 @@ unsafe impl<'js> JsLifetime<'js> for Desktop<'js> {
 }
 
 /// Drops the accessories, member decorations, context menu actions, open page
-/// callbacks, banners, emoji pick handlers, hidden counts, sidebar collapses,
-/// header buttons and shortcuts `name` registered and redraws Discord without
-/// them.
+/// callbacks, banners, emoji pick handlers, hidden counts, call idle holds,
+/// sidebar collapses, header buttons and shortcuts `name` registered and
+/// redraws Discord without them.
 pub fn unload(ctx: &Ctx<'_>, name: &str) {
    let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
       return;
@@ -184,11 +193,18 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
          !held
       });
 
-   #[cfg(target_arch = "x86_64")]
+   #[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
    {
       let mut hidden = registry.hidden_counts.borrow_mut();
       hidden.retain(|(_, plugin, _)| plugin != name);
       counts::hide(hidden.iter().map(|&(.., count)| count));
+
+      let mut idle = registry.call_idle.borrow_mut();
+      let before = idle.len();
+      idle.retain(|(_, plugin, _)| plugin != name);
+      if idle.len() != before {
+         call_idle::set_disabled(idle.iter().map(|&(.., kind)| kind));
+      }
    }
 
    themes::unload(name);

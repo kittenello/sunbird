@@ -1554,6 +1554,8 @@ const DESKTOP_FULL: &[&str] = &[
    "clear-urls",
    "fix-embeds",
    "platform-indicators",
+   #[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
+   "disable-call-idle",
 ];
 
 const DESKTOP_PARTIAL: &[&str] = &["fakenitro"];

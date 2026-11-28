@@ -2,6 +2,8 @@
 //! every binary of its [`Family`], whatever the ISA.
 
 #[cfg(any(target_arch = "x86_64", target_os = "macos"))]
+pub mod call_idle;
+#[cfg(any(target_arch = "x86_64", target_os = "macos"))]
 pub mod message;
 #[cfg(any(target_arch = "x86_64", target_os = "macos"))]
 pub mod settings;
@@ -167,6 +169,42 @@ pub const LOCATORS: &[Locator] = &[
          })
       },
    },
+   #[cfg(any(target_arch = "x86_64", target_os = "macos"))]
+   Locator {
+      name:     "call idle",
+      families: DESKTOP,
+      run:      |ix| {
+         if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+            return Ok("x86-64 only".to_owned());
+         }
+         let dm = call_idle::dm_idle(ix)
+            .and_then(|func| hook_point(ix.image, func).map(|point| (func, point)));
+         let afk = call_idle::guild_afk(ix).and_then(|found| {
+            Ok((
+               found,
+               hook_point(ix.image, found.move_cb)?,
+               hook_point(ix.image, found.disconnect)?,
+            ))
+         });
+         match (dm, afk) {
+            (Ok((dm_addr, dm_point)), Ok((found, move_point, disc_point))) => {
+               if dm_addr == found.move_cb || dm_addr == found.disconnect {
+                  return Err(format!(
+                     "DM call idle check {dm_addr:#x} collides with guild AFK callbacks ({:#x}, \
+                      {:#x})",
+                     found.move_cb, found.disconnect
+                  ));
+               }
+               Ok(format!(
+                  "dm {dm_point}, afk_move {move_point}, afk_disconnect {disc_point}"
+               ))
+            },
+            (Err(dm_err), Err(afk_err)) => Err(format!("dm: {dm_err}; guild_afk: {afk_err}")),
+            (Err(dm_err), Ok(_)) => Err(format!("dm: {dm_err} (guild_afk ok)")),
+            (Ok(_), Err(afk_err)) => Err(format!("guild_afk: {afk_err} (dm ok)")),
+         }
+      },
+   },
 ];
 
 /// The `ClientAccessGate` read the runtime makes answer "no gate". The
@@ -248,4 +286,20 @@ fn hookable(ix: &Index<'_>, func: usize) -> Found<String> {
       },
       _ => Ok(format!("{func:#x}")),
    }
+}
+
+/// `func` with either its movable x86-64 entry prologue or the pointer slots
+/// `desktop::hook_point` swaps when the entry cannot move.
+#[cfg(any(target_arch = "x86_64", target_os = "macos"))]
+fn hook_point(image: &phoenix_hook::image::Image<'_>, func: usize) -> Found<String> {
+   crate::desktop::hook_point(image, func).map(|point| {
+      match point {
+         crate::desktop::HookPoint::Entry(prologue) => {
+            format!("{func:#x} (prologue {})", prologue.len)
+         },
+         crate::desktop::HookPoint::Slots(slots) => {
+            format!("{func:#x} (slots {slots:x?})")
+         },
+      }
+   })
 }

@@ -49,11 +49,19 @@ use rquickjs::{
       This,
    },
 };
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
+use rquickjs::object::Property;
 
-#[cfg(target_arch = "x86_64")]
-use crate::counts::{
-   self,
-   Count,
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
+use crate::{
+   call_idle::{
+      self,
+      IdleKind,
+   },
+   counts::{
+      self,
+      Count,
+   },
 };
 use crate::{
    accessories::{
@@ -1534,6 +1542,11 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
       })?,
    )?;
 
+   #[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
+   if call_idle::ready() {
+      ui.set("disableCallIdle", disable_call_idle_function(ctx, plugin)?)?;
+   }
+
    let owner = plugin.to_owned();
    ui.set(
       "addMessageAccessory",
@@ -1825,7 +1838,7 @@ fn on_emoji_pick<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Function
 }
 
 /// `phoenix.ui.hideCount`, until the returned remover runs.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
 fn hide_count<'js>(ctx: &Ctx<'js>, plugin: &str, name: &str) -> rquickjs::Result<Function<'js>> {
    static NEXT_HIDE: AtomicU64 = AtomicU64::new(1);
 
@@ -1853,9 +1866,92 @@ fn hide_count<'js>(ctx: &Ctx<'js>, plugin: &str, name: &str) -> rquickjs::Result
 }
 
 /// macOS has no pending count locators yet, so the counts stay.
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(all(target_arch = "x86_64", not(target_os = "macos"))))]
 fn hide_count<'js>(ctx: &Ctx<'js>, _plugin: &str, _name: &str) -> rquickjs::Result<Function<'js>> {
    noop_handle(ctx)
+}
+
+/// Builds `phoenix.ui.disableCallIdle` with a frozen `supported` list naming
+/// each idle kind hooked on this build.
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
+fn disable_call_idle_function<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+) -> rquickjs::Result<Function<'js>> {
+   let idle_owner = plugin.to_owned();
+   let disable = Function::new(ctx.clone(), move |ctx: Ctx<'js>, name: String| {
+      disable_call_idle(&ctx, &idle_owner, &name)
+   })?;
+   let supported = Array::new(ctx.clone())?;
+   let mut index = 0;
+   for (kind, name) in [
+      (IdleKind::DmCall, "dmCall"),
+      (IdleKind::GuildAfk, "guildAfk"),
+   ] {
+      if call_idle::supports(kind) {
+         supported.set(index, name)?;
+         index += 1;
+      }
+   }
+   ctx.globals()
+      .get::<_, Object>("Object")?
+      .get::<_, Function>("freeze")?
+      .call::<_, Value<'js>>((supported.clone(),))?;
+   disable.prop("supported", Property::from(supported).enumerable())?;
+   Ok(disable)
+}
+
+/// `phoenix.ui.disableCallIdle`, until the returned remover runs.
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
+fn disable_call_idle<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   name: &str,
+) -> rquickjs::Result<Function<'js>> {
+   static NEXT_IDLE: AtomicU64 = AtomicU64::new(1);
+
+   let kind = name.parse::<IdleKind>().map_err(|()| {
+      Exception::throw_type(
+         ctx,
+         &format!("unknown idle kind {name:?}, expected \"dmCall\" or \"guildAfk\""),
+      )
+   })?;
+   if ctx.userdata::<Registry<'js>>().is_some()
+      && plugin != "console"
+      && phoenix_runtime::js::granted(ctx, plugin).is_none()
+   {
+      return Err(Exception::throw_message(
+         ctx,
+         &format!("plugin {plugin:?} is not loaded"),
+      ));
+   }
+   if !call_idle::supports(kind) {
+      return Err(Exception::throw_message(
+         ctx,
+         &format!("call idle kind {name:?} is unavailable on this build"),
+      ));
+   }
+   if ctx.userdata::<Desktop<'js>>().is_none() {
+      return noop_handle(ctx);
+   }
+   let hold = NEXT_IDLE.fetch_add(1, Ordering::Relaxed);
+   let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+      let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+         return;
+      };
+      let mut disabled = registry.call_idle.borrow_mut();
+      let before = disabled.len();
+      disabled.retain(|&(held, ..)| held != hold);
+      if disabled.len() != before {
+         call_idle::set_disabled(disabled.iter().map(|&(.., kind)| kind));
+      }
+   })?;
+   if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
+      let mut disabled = registry.call_idle.borrow_mut();
+      disabled.push((hold, plugin.to_owned(), kind));
+      call_idle::set_disabled(disabled.iter().map(|&(.., kind)| kind));
+   }
+   Ok(remove)
 }
 
 pub fn on_send<'js>(
@@ -1882,4 +1978,446 @@ pub fn on_send<'js>(
             .retain(|(existing, ..)| *existing != id);
       }
    })
+}
+
+#[cfg(all(test, target_arch = "x86_64", not(target_os = "macos")))]
+mod tests {
+   use std::{
+      ffi::c_void,
+      path::Path,
+   };
+
+   use phoenix_hook::image::Image;
+   use phoenix_runtime::{
+      Notice,
+      Platform,
+      PluginState,
+      discord::{
+         Authorization,
+         DiscordError,
+      },
+      fetch::{
+         FetchError,
+         Request,
+         Response,
+      },
+      permissions::Permissions,
+      store::{
+         Rows,
+         StoreError,
+      },
+   };
+   use phoenix_sigs::registry::GatewayRegistry;
+   use rquickjs::{
+      Context,
+      Runtime,
+   };
+
+   use super::*;
+
+   struct TestPlatform;
+
+   static TEST_PLATFORM: TestPlatform = TestPlatform;
+
+   impl Platform for TestPlatform {
+      fn send(&self, _request: &Request) -> Result<Response, FetchError> {
+         unreachable!()
+      }
+
+      fn query(&self, _database: &Path, _sql: &str, _args: &[String]) -> Result<Rows, StoreError> {
+         unreachable!()
+      }
+
+      fn discord(
+         &self,
+         _method: &str,
+         _path: &str,
+         _headers: Vec<(String, String)>,
+         _body: Vec<u8>,
+      ) -> Result<Response, DiscordError> {
+         unreachable!()
+      }
+
+      fn authorize(&self, _request: &Authorization) -> Result<String, DiscordError> {
+         unreachable!()
+      }
+
+      fn init(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+         ctx.store_userdata(Desktop::default())
+            .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?;
+         Ok(())
+      }
+
+      fn api<'js>(
+         &self,
+         ctx: &Ctx<'js>,
+         plugin: &str,
+         _permissions: &Permissions,
+         api: &Object<'js>,
+         messages: &Object<'js>,
+      ) -> rquickjs::Result<()> {
+         desktop_patch_api(ctx, plugin, api, messages)
+      }
+
+      fn unload(&self, ctx: &Ctx<'_>, plugin: &str) {
+         crate::js::unload(ctx, plugin);
+      }
+
+      fn staff(&self, _image: &'static Image<'static>) {}
+
+      fn gateway(&self, _store: *mut c_void) {}
+
+      fn started(&self, _first_run: bool, _plugins: &[String]) {}
+
+      fn refresh(&self) {}
+
+      fn toast(&self, _message: &str) {}
+
+      fn notify(&self, _notice: Notice<'_>) {}
+   }
+
+   fn eval_ui(ctx: &Ctx<'_>, plugin: &str, body: &str) -> Result<String, String> {
+      let run = || -> rquickjs::Result<String> {
+         let ui = desktop_ui_object(ctx, plugin)?;
+         let func: Function<'_> = ctx.eval(format!("(function (ui) {{\n{body}\n}})"))?;
+         func.call((ui,))
+      };
+      run().catch(ctx).map_err(|err| err.to_string())
+   }
+
+   #[test]
+   fn disable_call_idle_absent_when_unhooked() {
+      for (dm, afk_move, afk_disconnect) in
+         [(false, false, false), (false, true, false), (false, false, true)]
+      {
+         let _guard = call_idle::test_hooks(dm, afk_move, afk_disconnect);
+         let runtime = Runtime::new().expect("runtime");
+         let context = Context::full(&runtime).expect("context");
+         context.with(|ctx| {
+            ctx.store_userdata(Desktop::default()).expect("userdata");
+            let present = eval_ui(
+               &ctx,
+               "p",
+               "return String('disableCallIdle' in ui) + ':' + typeof ui.disableCallIdle;",
+            )
+            .expect("eval");
+            assert_eq!(present, "false:undefined");
+         });
+      }
+   }
+
+   #[test]
+   fn disable_call_idle_validates_args_and_partial_availability() {
+      {
+         let _guard = call_idle::test_hooks(true, true, false);
+         let runtime = Runtime::new().expect("runtime");
+         let context = Context::full(&runtime).expect("context");
+         context.with(|ctx| {
+            ctx.store_userdata(Desktop::default()).expect("userdata");
+
+            let supported = eval_ui(
+               &ctx,
+               "p",
+               "const d = Object.getOwnPropertyDescriptor(ui.disableCallIdle, 'supported'); \
+                const ro = d.enumerable && !d.writable && !d.configurable; \
+                return JSON.stringify(ui.disableCallIdle.supported) + ':' + \
+                   Object.isFrozen(ui.disableCallIdle.supported) + ':' + ro;",
+            )
+            .expect("eval");
+            assert_eq!(supported, "[\"dmCall\"]:true:true");
+
+            let unknown = eval_ui(
+               &ctx,
+               "p",
+               "try { ui.disableCallIdle('bogus'); return 'ok'; } \
+                catch (e) { return (e instanceof TypeError) + ':' + e.message; }",
+            )
+            .expect("eval");
+            assert!(unknown.starts_with("true:unknown idle kind"), "{unknown}");
+
+            let non_str = eval_ui(
+               &ctx,
+               "p",
+               "try { ui.disableCallIdle(123); return 'ok'; } \
+                catch (e) { return String(e instanceof TypeError); }",
+            )
+            .expect("eval");
+            assert_eq!(non_str, "true");
+
+            let unavailable = eval_ui(
+               &ctx,
+               "p",
+               "try { ui.disableCallIdle('guildAfk'); return 'ok'; } \
+                catch (e) { \
+                   const plain = e instanceof Error && !(e instanceof TypeError); \
+                   return plain + ':' + e.message; \
+                }",
+            )
+            .expect("eval");
+            assert!(
+               unavailable.starts_with("true:call idle kind \"guildAfk\" is unavailable"),
+               "{unavailable}"
+            );
+            assert!(!call_idle::is_disabled(IdleKind::GuildAfk));
+            assert!(
+               ctx.userdata::<Desktop<'_>>()
+                  .expect("userdata")
+                  .call_idle
+                  .borrow()
+                  .is_empty()
+            );
+
+            let ok = eval_ui(
+               &ctx,
+               "p",
+               "const off = ui.disableCallIdle('dmCall'); return typeof off;",
+            )
+            .expect("eval");
+            assert_eq!(ok, "function");
+            assert!(call_idle::is_disabled(IdleKind::DmCall));
+         });
+      }
+      {
+         let _guard = call_idle::test_hooks(true, false, false);
+         let runtime = Runtime::new().expect("runtime");
+         let context = Context::full(&runtime).expect("context");
+         context.with(|ctx| {
+            ctx.store_userdata(Desktop::default()).expect("userdata");
+            let supported = eval_ui(
+               &ctx,
+               "p",
+               "return JSON.stringify(ui.disableCallIdle.supported) + ':' + \
+                Object.isFrozen(ui.disableCallIdle.supported);",
+            )
+            .expect("eval");
+            assert_eq!(supported, "[\"dmCall\"]:true");
+         });
+      }
+   }
+
+   #[test]
+   fn disable_call_idle_reverse_partial_and_missing_userdata() {
+      {
+         let _guard = call_idle::test_hooks(false, true, true);
+         let runtime = Runtime::new().expect("runtime");
+         let context = Context::full(&runtime).expect("context");
+         context.with(|ctx| {
+            ctx.store_userdata(Desktop::default()).expect("userdata");
+
+            let supported = eval_ui(
+               &ctx,
+               "p",
+               "return JSON.stringify(ui.disableCallIdle.supported) + ':' + \
+                Object.isFrozen(ui.disableCallIdle.supported);",
+            )
+            .expect("eval");
+            assert_eq!(supported, "[\"guildAfk\"]:true");
+
+            let unavailable = eval_ui(
+               &ctx,
+               "p",
+               "try { ui.disableCallIdle('dmCall'); return 'ok'; } \
+                catch (e) { \
+                   const plain = e instanceof Error && !(e instanceof TypeError); \
+                   return plain + ':' + e.message; \
+                }",
+            )
+            .expect("eval");
+            assert!(
+               unavailable.starts_with("true:call idle kind \"dmCall\" is unavailable"),
+               "{unavailable}"
+            );
+            assert!(!call_idle::is_disabled(IdleKind::DmCall));
+            assert!(
+               ctx.userdata::<Desktop<'_>>()
+                  .expect("userdata")
+                  .call_idle
+                  .borrow()
+                  .is_empty()
+            );
+
+            let ok = eval_ui(
+               &ctx,
+               "p",
+               "const off = ui.disableCallIdle('guildAfk'); return typeof off;",
+            )
+            .expect("eval");
+            assert_eq!(ok, "function");
+            assert!(call_idle::is_disabled(IdleKind::GuildAfk));
+         });
+      }
+      {
+         let _guard = call_idle::test_hooks(true, true, true);
+         let runtime = Runtime::new().expect("runtime");
+         let context = Context::full(&runtime).expect("context");
+         context.with(|ctx| {
+            let supported = eval_ui(
+               &ctx,
+               "p",
+               "const off = ui.disableCallIdle('dmCall'); \
+                off(); \
+                return JSON.stringify(ui.disableCallIdle.supported) + ':' + \
+                   Object.isFrozen(ui.disableCallIdle.supported) + ':' + \
+                   typeof off + ':' + typeof off.update + ':' + typeof off.close;",
+            )
+            .expect("eval");
+            assert_eq!(
+               supported,
+               "[\"dmCall\",\"guildAfk\"]:true:function:function:function"
+            );
+            assert!(!call_idle::is_disabled(IdleKind::DmCall));
+         });
+      }
+   }
+
+   #[test]
+   fn disable_call_idle_refcounts_is_idempotent_and_unloads() {
+      let _guard = call_idle::test_hooks(true, true, true);
+      let runtime = Runtime::new().expect("runtime");
+      let context = Context::full(&runtime).expect("context");
+      context.with(|ctx| {
+         ctx.store_userdata(Desktop::default()).expect("userdata");
+
+         let ui_a = desktop_ui_object(&ctx, "plugin-a").expect("ui_a");
+         let ui_b = desktop_ui_object(&ctx, "plugin-b").expect("ui_b");
+         let globals = ctx.globals();
+         globals.set("uiA", ui_a).expect("set uiA");
+         globals.set("uiB", ui_b).expect("set uiB");
+
+         ctx.eval::<(), _>(
+            "globalThis.aDm = uiA.disableCallIdle('dmCall');\n\
+             globalThis.aAfk = uiA.disableCallIdle('guildAfk');\n\
+             globalThis.bDm = uiB.disableCallIdle('dmCall');",
+         )
+         .expect("acquire holds");
+         assert!(call_idle::is_disabled(IdleKind::DmCall));
+         assert!(call_idle::is_disabled(IdleKind::GuildAfk));
+
+         // Removing plugin-a's dmCall hold twice must keep plugin-b's hold active.
+         ctx.eval::<(), _>("aDm(); aDm();").expect("idempotent remove");
+         assert!(call_idle::is_disabled(IdleKind::DmCall));
+         assert!(call_idle::is_disabled(IdleKind::GuildAfk));
+
+         // Unloading plugin-a clears guildAfk while keeping plugin-b's dmCall hold.
+         crate::js::unload(&ctx, "plugin-a");
+         assert!(call_idle::is_disabled(IdleKind::DmCall));
+         assert!(!call_idle::is_disabled(IdleKind::GuildAfk));
+
+         // Re-acquire guildAfk from plugin-b before calling plugin-a's stale remover
+         // so the test proves stale removers cannot release another hold of that kind.
+         ctx.eval::<(), _>("globalThis.bAfk = uiB.disableCallIdle('guildAfk');")
+            .expect("re-acquire guildAfk");
+         assert!(call_idle::is_disabled(IdleKind::GuildAfk));
+
+         ctx.eval::<(), _>("aAfk();").expect("stale remove");
+         assert!(call_idle::is_disabled(IdleKind::DmCall));
+         assert!(call_idle::is_disabled(IdleKind::GuildAfk));
+
+         // Releasing plugin-b's remaining holds restores both kinds and empties the registry.
+         ctx.eval::<(), _>("bDm(); bAfk();").expect("final remove");
+         assert!(!call_idle::is_disabled(IdleKind::DmCall));
+         assert!(!call_idle::is_disabled(IdleKind::GuildAfk));
+         assert!(
+            ctx.userdata::<Desktop<'_>>()
+               .expect("userdata")
+               .call_idle
+               .borrow()
+               .is_empty()
+         );
+      });
+   }
+
+   #[test]
+   fn disable_call_idle_cleans_up_on_eval_failure() {
+      let _guard = call_idle::test_hooks(true, true, false);
+      phoenix_runtime::set_platform(&TEST_PLATFORM);
+      let mut engine = Engine::new(&GatewayRegistry::default()).expect("engine");
+      engine.install(
+         "partial-fail",
+         "phoenix.ui.disableCallIdle('dmCall');\n\
+          phoenix.ui.disableCallIdle('guildAfk');"
+            .to_owned(),
+      );
+
+      let info = engine
+         .plugins()
+         .into_iter()
+         .find(|plugin| plugin.name == "partial-fail")
+         .expect("plugin entry");
+      assert!(
+         matches!(info.state, PluginState::Failed(ref err) if err.contains("guildAfk")),
+         "unexpected state: {:?}",
+         info.state
+      );
+      assert!(!call_idle::is_disabled(IdleKind::DmCall));
+      assert!(!call_idle::is_disabled(IdleKind::GuildAfk));
+      engine.with(|ctx| {
+         assert!(
+            ctx.userdata::<Desktop<'_>>()
+               .expect("userdata")
+               .call_idle
+               .borrow()
+               .is_empty()
+         );
+      });
+   }
+
+   #[test]
+   fn disable_call_idle_rejects_unloaded_plugin_and_allows_console() {
+      let _guard = call_idle::test_hooks(true, true, true);
+      phoenix_runtime::set_platform(&TEST_PLATFORM);
+      let mut engine = Engine::new(&GatewayRegistry::default()).expect("engine");
+      engine.install(
+         "async-reacquire",
+         "const disable = phoenix.ui.disableCallIdle;\n\
+          phoenix.onUnload(() => {\n\
+             Promise.resolve().then(() => disable('dmCall'));\n\
+          });\n\
+          disable('dmCall');"
+            .to_owned(),
+      );
+      assert!(call_idle::is_disabled(IdleKind::DmCall));
+
+      // Replacing the plugin unloads the old instance, runs its onUnload microtask
+      // after grants are removed, and must not allow re-acquiring a leaked hold.
+      engine.install("async-reacquire", String::new());
+      assert!(!call_idle::is_disabled(IdleKind::DmCall));
+      engine.with(|ctx| {
+         assert!(
+            ctx.userdata::<Desktop<'_>>()
+               .expect("userdata")
+               .call_idle
+               .borrow()
+               .is_empty()
+         );
+
+         let rejected = eval_ui(
+            &ctx,
+            "unloaded-plugin",
+            "try { ui.disableCallIdle('dmCall'); return 'ok'; } \
+             catch (e) { \
+                const plain = e instanceof Error && !(e instanceof TypeError); \
+                return plain + ':' + e.message; \
+             }",
+         )
+         .expect("eval");
+         assert!(
+            rejected.starts_with("true:plugin \"unloaded-plugin\" is not loaded"),
+            "{rejected}"
+         );
+         assert!(!call_idle::is_disabled(IdleKind::DmCall));
+
+         let console_ok = eval_ui(
+            &ctx,
+            "console",
+            "const off = ui.disableCallIdle('dmCall'); \
+             const active = typeof off === 'function'; \
+             off(); \
+             return String(active);",
+         )
+         .expect("eval");
+         assert_eq!(console_ok, "true");
+         assert!(!call_idle::is_disabled(IdleKind::DmCall));
+      });
+   }
 }
