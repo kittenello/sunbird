@@ -1455,15 +1455,35 @@ declare namespace Phoenix {
     update(patch: Partial<Pick<SurfaceButtonOptions, "label" | "priority">>): void;
   }
 
-  type NavigationMenu = "server" | "channel" | "user";
+  interface SurfaceSectionOptions {
+    title?: string;
+    content: Rendered;
+    priority?: number;
+  }
+
+  interface SurfaceSectionRemover {
+    (): void;
+    /// Replaces the section's content and options.
+    update(options: SurfaceSectionOptions): void;
+  }
+
+  type NavigationMenu = "server" | "channel" | "user" | "message";
 
   interface NavigationMenuAction {
     label: string;
     icon?: Icon;
     danger?: boolean;
     priority?: number;
+    /// Place the action relative to a native item's id. An unavailable id falls back to the end.
+    beforeId?: string;
+    afterId?: string;
     onPress(ctx: { menu: NavigationMenu; targetId: string | null }): void;
   }
+
+  type NavigationMenuEdit =
+    | { id: string; beforeId: string; afterId?: never }
+    | { id: string; afterId: string; beforeId?: never }
+    | { id: string; beforeId?: never; afterId?: never };
 
   interface PageButton {
     label: string;
@@ -1513,10 +1533,14 @@ declare namespace Phoenix {
     hasSurface?(surface: UiSurface): boolean;
     /// Windows. Adds a native button and throws if hasSurface reports it unavailable.
     addSurfaceButton?(surface: UiSurface, options: SurfaceButtonOptions): SurfaceButtonRemover;
+    /// Windows. Renders a section of text or icons on the selected surface.
+    addSurfaceSection?(surface: "profile" | "serverList", options: SurfaceSectionOptions): SurfaceSectionRemover;
     /// Windows. Whether a native navigation context menu can host plugin actions.
     hasContextMenu?(menu: NavigationMenu): boolean;
     /// Windows. Appends a native action to the menu and returns its remover.
     addContextMenuAction?(menu: NavigationMenu, options: NavigationMenuAction): Remover;
+    /// Windows. Moves or hides top-level native items with an inline id (up to 23 UTF-8 bytes).
+    patchContextMenu?(menu: NavigationMenu, edits: NavigationMenuEdit[]): Remover;
     /// A line under each message's content, or after its timestamp with `placement: "header"`.
     /// It runs once per message and place, and the result is kept until `update`.
     addMessageAccessory(options: {
