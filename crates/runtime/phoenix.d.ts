@@ -1506,7 +1506,7 @@ declare namespace Phoenix {
     /// to Mana's icon of that name (`res://ic_mana_panel_open` is `PanelOpen`); `tint` is ignored.
     addHeaderButton(options: ButtonOptions): ButtonRemover;
     /// In the message box, left of the emoji button on mobile. Windows renders a
-    /// labeled button in the composer when its native surface is available.
+    /// labeled button in the composer's action row when its native surface is available.
     /// Its click context provides the account id when cached. Channel and reply are mobile-only.
     addComposerButton(options: ButtonOptions): ButtonRemover;
     /// Windows. Whether the current Phoenix build has a native plugin button slot here.
