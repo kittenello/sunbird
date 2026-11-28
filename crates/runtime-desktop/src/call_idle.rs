@@ -11,7 +11,7 @@
 use std::{
    str::FromStr,
    sync::atomic::{
-      AtomicBool,
+      AtomicU8,
       AtomicUsize,
       Ordering,
    },
@@ -27,8 +27,15 @@ use phoenix_sigs::{
    locate::call_idle,
 };
 
-static DISABLE_DM_CALL: AtomicBool = AtomicBool::new(false);
-static DISABLE_GUILD_AFK: AtomicBool = AtomicBool::new(false);
+const DM_BIT: u8 = 1 << 0;
+const AFK_BIT: u8 = 1 << 1;
+
+const DM_STAY: &str = "DM call idle stays active";
+const AFK_STAY: &str = "guild AFK timeouts stay active";
+
+/// Bitmask of currently suppressed [`IdleKind`]s (`DM_BIT` | `AFK_BIT`), packed
+/// into one byte so [`set_disabled`] updates both kinds atomically.
+static DISABLED: AtomicU8 = AtomicU8::new(0);
 
 static DM_IDLE: AtomicUsize = AtomicUsize::new(0);
 static AFK_MOVE: AtomicUsize = AtomicUsize::new(0);
@@ -52,6 +59,26 @@ impl FromStr for IdleKind {
    }
 }
 
+/// Pre-resolved DM call idle hook target.
+pub struct DmHook {
+   func:  usize,
+   point: HookPoint,
+}
+
+/// Pre-resolved guild AFK move and disconnect hook targets.
+pub struct GuildAfkHook {
+   move_cb:          usize,
+   move_point:       HookPoint,
+   disconnect:       usize,
+   disconnect_point: HookPoint,
+}
+
+/// Cross-validated call idle hook targets resolved before any code is patched.
+pub struct Located {
+   pub dm:        Result<DmHook, String>,
+   pub guild_afk: Result<GuildAfkHook, String>,
+}
+
 /// Whether every hook required for `kind` installed on this build.
 #[must_use]
 pub fn supports(kind: IdleKind) -> bool {
@@ -69,25 +96,61 @@ pub fn ready() -> bool {
    supports(IdleKind::DmCall) || supports(IdleKind::GuildAfk)
 }
 
-/// Hooks the DM call idle check and both guild AFK timeout callbacks from
-/// [`crate::prepare`], before Discord's threads run.
-pub fn install(image: &Image<'static>, ix: &Index<'_>) {
-   install_dm(image, ix);
-   install_guild_afk(image, ix);
+/// Locates, cross-validates, and resolves hook points for all three call idle
+/// targets before any hook mutates `image`.
+#[must_use]
+pub fn locate(image: &Image<'static>, ix: &Index<'_>) -> Located {
+   let (dm, afk) = validate_targets(call_idle::dm_idle(ix), call_idle::guild_afk(ix));
+   let dm = dm.and_then(|func| {
+      let point = desktop::hook_point(image, func).map_err(|err| format!("dm_idle: {err}"))?;
+      Ok(DmHook { func, point })
+   });
+   let guild_afk = afk.and_then(|found| {
+      let move_point =
+         desktop::hook_point(image, found.move_cb).map_err(|err| format!("afk_move: {err}"))?;
+      let disconnect_point = desktop::hook_point(image, found.disconnect)
+         .map_err(|err| format!("afk_disconnect: {err}"))?;
+      Ok(GuildAfkHook {
+         move_cb: found.move_cb,
+         move_point,
+         disconnect: found.disconnect,
+         disconnect_point,
+      })
+   });
+   Located { dm, guild_afk }
 }
 
-fn install_dm(image: &Image<'static>, ix: &Index<'_>) {
-   let func = match call_idle::dm_idle(ix) {
-      Ok(func) => func,
-      Err(err) => {
-         log::warn!("call idle: dm_idle: {err}, DM call idle stays active");
-         return;
+/// Rejects `move_cb == disconnect` and any address alias between `dm_idle` and
+/// `{move_cb, disconnect}` while keeping independent locator failures isolated.
+fn validate_targets(
+   dm: Result<usize, String>,
+   afk: Result<call_idle::GuildAfk, String>,
+) -> (Result<usize, String>, Result<call_idle::GuildAfk, String>) {
+   let dm = dm.map_err(|err| format!("dm_idle: {err}"));
+   let afk = afk.map_err(|err| format!("guild_afk: {err}"));
+   match (dm, afk) {
+      (Ok(dm_addr), Ok(found)) if dm_addr == found.move_cb || dm_addr == found.disconnect => {
+         let msg = format!("dm_idle and guild_afk resolved the same address {dm_addr:#x}");
+         (Err(msg.clone()), Err(msg))
       },
-   };
-   let point = match desktop::hook_point(image, func) {
-      Ok(point) => point,
+      (dm, Ok(found)) if found.move_cb == found.disconnect => {
+         let msg = format!(
+            "guild_afk resolved the same address {:#x} for move and disconnect",
+            found.move_cb
+         );
+         (dm, Err(msg))
+      },
+      (dm, afk) => (dm, afk),
+   }
+}
+
+/// Hooks the DM call idle check from [`crate::prepare`], before Discord's
+/// threads run.
+pub fn install_dm(image: &Image<'static>, found: Result<DmHook, String>) {
+   let target = match found {
+      Ok(target) => target,
       Err(err) => {
-         log::warn!("call idle: dm_idle: {err}");
+         log::warn!("call idle: {err}, {DM_STAY}");
          return;
       },
    };
@@ -98,41 +161,22 @@ fn install_dm(image: &Image<'static>, ix: &Index<'_>) {
       attach(
          image,
          "dm_idle",
-         func,
-         &point,
+         DM_STAY,
+         target.func,
+         &target.point,
          dm_idle_shim as *const () as usize,
          &DM_IDLE,
       );
    }
 }
 
-fn install_guild_afk(image: &Image<'static>, ix: &Index<'_>) {
-   let found = match call_idle::guild_afk(ix) {
-      Ok(found) => found,
+/// Hooks both guild AFK timeout callbacks from [`crate::prepare`], before
+/// Discord's threads run.
+pub fn install_guild_afk(image: &Image<'static>, found: Result<GuildAfkHook, String>) {
+   let target = match found {
+      Ok(target) => target,
       Err(err) => {
-         log::warn!("call idle: guild_afk: {err}, guild AFK timeouts stay active");
-         return;
-      },
-   };
-   if found.move_cb == found.disconnect {
-      log::warn!(
-         "call idle: guild_afk resolved the same address {:#x} for move and disconnect, guild AFK \
-          timeouts stay active",
-         found.move_cb
-      );
-      return;
-   }
-   let move_point = match desktop::hook_point(image, found.move_cb) {
-      Ok(point) => point,
-      Err(err) => {
-         log::warn!("call idle: afk_move: {err}, guild AFK timeouts stay active");
-         return;
-      },
-   };
-   let disconnect_point = match desktop::hook_point(image, found.disconnect) {
-      Ok(point) => point,
-      Err(err) => {
-         log::warn!("call idle: afk_disconnect: {err}, guild AFK timeouts stay active");
+         log::warn!("call idle: {err}, {AFK_STAY}");
          return;
       },
    };
@@ -143,8 +187,9 @@ fn install_guild_afk(image: &Image<'static>, ix: &Index<'_>) {
       attach(
          image,
          "afk_move",
-         found.move_cb,
-         &move_point,
+         AFK_STAY,
+         target.move_cb,
+         &target.move_point,
          afk_move_shim as *const () as usize,
          &AFK_MOVE,
       )
@@ -157,8 +202,9 @@ fn install_guild_afk(image: &Image<'static>, ix: &Index<'_>) {
       attach(
          image,
          "afk_disconnect",
-         found.disconnect,
-         &disconnect_point,
+         AFK_STAY,
+         target.disconnect,
+         &target.disconnect_point,
          afk_disconnect_shim as *const () as usize,
          &AFK_DISCONNECT,
       );
@@ -168,19 +214,25 @@ fn install_guild_afk(image: &Image<'static>, ix: &Index<'_>) {
 /// Enables suppression for each supported kind in `disabled` and restores the
 /// rest.
 pub fn set_disabled(disabled: impl IntoIterator<Item = IdleKind>) {
-   let (mut dm, mut afk) = (false, false);
+   let mut next = 0u8;
    for kind in disabled {
       match kind {
-         IdleKind::DmCall => dm = true,
-         IdleKind::GuildAfk => afk = true,
+         IdleKind::DmCall => next |= DM_BIT,
+         IdleKind::GuildAfk => next |= AFK_BIT,
       }
    }
-   let dm = dm && supports(IdleKind::DmCall);
-   let afk = afk && supports(IdleKind::GuildAfk);
-   let dm_changed = DISABLE_DM_CALL.swap(dm, Ordering::AcqRel) != dm;
-   let afk_changed = DISABLE_GUILD_AFK.swap(afk, Ordering::AcqRel) != afk;
-   if dm_changed || afk_changed {
-      log::info!("call idle: dmCall disabled={dm}, guildAfk disabled={afk}");
+   if !supports(IdleKind::DmCall) {
+      next &= !DM_BIT;
+   }
+   if !supports(IdleKind::GuildAfk) {
+      next &= !AFK_BIT;
+   }
+   if DISABLED.swap(next, Ordering::AcqRel) != next {
+      log::info!(
+         "call idle: dmCall disabled={}, guildAfk disabled={}",
+         next & DM_BIT != 0,
+         next & AFK_BIT != 0,
+      );
    }
 }
 
@@ -193,6 +245,7 @@ pub fn set_disabled(disabled: impl IntoIterator<Item = IdleKind>) {
 unsafe fn attach(
    image: &Image<'static>,
    label: &str,
+   impact: &str,
    func: usize,
    point: &HookPoint,
    detour: usize,
@@ -209,69 +262,75 @@ unsafe fn attach(
          true
       },
       Err(err) => {
-         log::warn!("call idle: {label}: {err}");
+         log::warn!("call idle: {label}: {err}, {impact}");
          false
       },
    }
 }
 
-/// Returns `Option::None` (`rax = 0, rdx = 0`) while [`DISABLE_DM_CALL`] is
-/// set, else tail-jumps to the original solo-in-DM-call check untouched.
+/// Returns `Option::None` (`rax = 0, rdx = 0`) while [`DM_BIT`] is set in
+/// [`DISABLED`], else tail-jumps to the original solo-in-DM-call check
+/// untouched.
 #[unsafe(naked)]
 extern "C" fn dm_idle_shim() {
    core::arch::naked_asm!(
-      "cmp byte ptr [rip + {disabled}], 0",
-      "je 2f",
+      "test byte ptr [rip + {flags}], {mask}",
+      "jz 2f",
       "xor eax, eax",
       "xor edx, edx",
       "ret",
       "2:",
       "jmp qword ptr [rip + {original}]",
-      disabled = sym DISABLE_DM_CALL,
+      flags = sym DISABLED,
+      mask = const DM_BIT,
       original = sym DM_IDLE,
    );
 }
 
-/// Returns immediately while [`DISABLE_GUILD_AFK`] is set, else tail-jumps to
-/// the original guild AFK move callback untouched.
+/// Returns immediately while [`AFK_BIT`] is set in [`DISABLED`], else
+/// tail-jumps to the original guild AFK move callback untouched.
 #[unsafe(naked)]
 extern "C" fn afk_move_shim() {
    core::arch::naked_asm!(
-      "cmp byte ptr [rip + {disabled}], 0",
-      "je 2f",
+      "test byte ptr [rip + {flags}], {mask}",
+      "jz 2f",
       "ret",
       "2:",
       "jmp qword ptr [rip + {original}]",
-      disabled = sym DISABLE_GUILD_AFK,
+      flags = sym DISABLED,
+      mask = const AFK_BIT,
       original = sym AFK_MOVE,
    );
 }
 
-/// Returns immediately while [`DISABLE_GUILD_AFK`] is set, else tail-jumps to
-/// the original guild AFK disconnect callback untouched.
+/// Returns immediately while [`AFK_BIT`] is set in [`DISABLED`], else
+/// tail-jumps to the original guild AFK disconnect callback untouched.
 #[unsafe(naked)]
 extern "C" fn afk_disconnect_shim() {
    core::arch::naked_asm!(
-      "cmp byte ptr [rip + {disabled}], 0",
-      "je 2f",
+      "test byte ptr [rip + {flags}], {mask}",
+      "jz 2f",
       "ret",
       "2:",
       "jmp qword ptr [rip + {original}]",
-      disabled = sym DISABLE_GUILD_AFK,
+      flags = sym DISABLED,
+      mask = const AFK_BIT,
       original = sym AFK_DISCONNECT,
    );
 }
 
 #[cfg(test)]
-pub(crate) struct TestHooksGuard {
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub struct TestHooksGuard {
    _lock: std::sync::MutexGuard<'static, ()>,
 }
 
 #[cfg(test)]
 impl Drop for TestHooksGuard {
    fn drop(&mut self) {
-      DISABLE_DM_CALL.store(false, Ordering::Release);
-      DISABLE_GUILD_AFK.store(false, Ordering::Release);
+      DISABLED.store(0, Ordering::Release);
       DM_IDLE.store(0, Ordering::Release);
       AFK_MOVE.store(0, Ordering::Release);
       AFK_DISCONNECT.store(0, Ordering::Release);
@@ -279,30 +338,172 @@ impl Drop for TestHooksGuard {
 }
 
 #[cfg(test)]
-pub(crate) fn test_hooks(dm: bool, afk_move: bool, afk_disconnect: bool) -> TestHooksGuard {
-   static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn test_hook_addrs(dm: usize, afk_move: usize, afk_disconnect: usize) -> TestHooksGuard {
    let lock = TEST_LOCK
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner);
-   DISABLE_DM_CALL.store(false, Ordering::Release);
-   DISABLE_GUILD_AFK.store(false, Ordering::Release);
-   DM_IDLE.store(usize::from(dm), Ordering::Release);
-   AFK_MOVE.store(usize::from(afk_move), Ordering::Release);
-   AFK_DISCONNECT.store(usize::from(afk_disconnect), Ordering::Release);
+   DISABLED.store(0, Ordering::Release);
+   DM_IDLE.store(dm, Ordering::Release);
+   AFK_MOVE.store(afk_move, Ordering::Release);
+   AFK_DISCONNECT.store(afk_disconnect, Ordering::Release);
    TestHooksGuard { _lock: lock }
 }
 
 #[cfg(test)]
-pub(crate) fn is_disabled(kind: IdleKind) -> bool {
-   match kind {
-      IdleKind::DmCall => DISABLE_DM_CALL.load(Ordering::Acquire),
-      IdleKind::GuildAfk => DISABLE_GUILD_AFK.load(Ordering::Acquire),
-   }
+pub fn test_hooks(dm: bool, afk_move: bool, afk_disconnect: bool) -> TestHooksGuard {
+   test_hook_addrs(
+      usize::from(dm),
+      usize::from(afk_move),
+      usize::from(afk_disconnect),
+   )
+}
+
+#[cfg(test)]
+pub fn is_disabled(kind: IdleKind) -> bool {
+   let bit = match kind {
+      IdleKind::DmCall => DM_BIT,
+      IdleKind::GuildAfk => AFK_BIT,
+   };
+   DISABLED.load(Ordering::Acquire) & bit != 0
 }
 
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   static DM_CALLS: AtomicUsize = AtomicUsize::new(0);
+   static DM_ARGS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+   static AFK_MOVE_CALLS: AtomicUsize = AtomicUsize::new(0);
+   static AFK_MOVE_ARGS: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
+   static AFK_DISCONNECT_CALLS: AtomicUsize = AtomicUsize::new(0);
+   static AFK_DISCONNECT_ARGS: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
+
+   const DM_EXPECTED_TAG: u64 = 1;
+   const DM_EXPECTED_CHANNEL: u64 = 0x1122_3344_5566_7788;
+
+   extern "C" fn record_dm_idle(arg0: usize, arg1: usize, arg2: usize, arg3: usize) {
+      DM_CALLS.fetch_add(1, Ordering::AcqRel);
+      DM_ARGS[0].store(arg0, Ordering::Release);
+      DM_ARGS[1].store(arg1, Ordering::Release);
+      DM_ARGS[2].store(arg2, Ordering::Release);
+      DM_ARGS[3].store(arg3, Ordering::Release);
+   }
+
+   /// Dummy `dm_idle` original recording its 4 register args and returning
+   /// `(rax = DM_EXPECTED_TAG, rdx = DM_EXPECTED_CHANNEL)`.
+   #[cfg(windows)]
+   #[unsafe(naked)]
+   extern "C" fn fake_dm_idle() {
+      core::arch::naked_asm!(
+         "sub rsp, 40",
+         "call {record}",
+         "mov rax, {tag}",
+         "mov rdx, {channel}",
+         "add rsp, 40",
+         "ret",
+         record = sym record_dm_idle,
+         tag = const DM_EXPECTED_TAG,
+         channel = const DM_EXPECTED_CHANNEL,
+      );
+   }
+
+   #[cfg(not(windows))]
+   #[unsafe(naked)]
+   extern "C" fn fake_dm_idle() {
+      core::arch::naked_asm!(
+         "sub rsp, 8",
+         "call {record}",
+         "mov rax, {tag}",
+         "mov rdx, {channel}",
+         "add rsp, 8",
+         "ret",
+         record = sym record_dm_idle,
+         tag = const DM_EXPECTED_TAG,
+         channel = const DM_EXPECTED_CHANNEL,
+      );
+   }
+
+   /// Calls [`dm_idle_shim`] with 4 register args, pre-poisoning `rax` to `-1`,
+   /// and captures the returned `(rax, rdx)` pair into `out`.
+   #[cfg(windows)]
+   #[unsafe(naked)]
+   unsafe extern "C" fn invoke_dm_idle_shim(
+      _a: usize,
+      _b: usize,
+      _c: usize,
+      _d: usize,
+      _out: *mut [u64; 2],
+   ) {
+      core::arch::naked_asm!(
+         "push rbx",
+         "mov rbx, qword ptr [rsp + 48]",
+         "sub rsp, 32",
+         "mov rax, -1",
+         "call {shim}",
+         "mov qword ptr [rbx], rax",
+         "mov qword ptr [rbx + 8], rdx",
+         "add rsp, 32",
+         "pop rbx",
+         "ret",
+         shim = sym dm_idle_shim,
+      );
+   }
+
+   #[cfg(not(windows))]
+   #[unsafe(naked)]
+   unsafe extern "C" fn invoke_dm_idle_shim(
+      _a: usize,
+      _b: usize,
+      _c: usize,
+      _d: usize,
+      _out: *mut [u64; 2],
+   ) {
+      core::arch::naked_asm!(
+         "push rbx",
+         "mov rbx, r8",
+         "mov rax, -1",
+         "call {shim}",
+         "mov qword ptr [rbx], rax",
+         "mov qword ptr [rbx + 8], rdx",
+         "pop rbx",
+         "ret",
+         shim = sym dm_idle_shim,
+      );
+   }
+
+   extern "C" fn fake_afk_move(
+      arg0: usize,
+      arg1: usize,
+      arg2: usize,
+      arg3: usize,
+      arg4: usize,
+      arg5: usize,
+   ) {
+      AFK_MOVE_CALLS.fetch_add(1, Ordering::AcqRel);
+      for (slot, val) in AFK_MOVE_ARGS
+         .iter()
+         .zip([arg0, arg1, arg2, arg3, arg4, arg5])
+      {
+         slot.store(val, Ordering::Release);
+      }
+   }
+
+   extern "C" fn fake_afk_disconnect(
+      arg0: usize,
+      arg1: usize,
+      arg2: usize,
+      arg3: usize,
+      arg4: usize,
+      arg5: usize,
+   ) {
+      AFK_DISCONNECT_CALLS.fetch_add(1, Ordering::AcqRel);
+      for (slot, val) in AFK_DISCONNECT_ARGS
+         .iter()
+         .zip([arg0, arg1, arg2, arg3, arg4, arg5])
+      {
+         slot.store(val, Ordering::Release);
+      }
+   }
 
    #[test]
    fn parses_known_idle_kinds_only() {
@@ -316,41 +517,16 @@ mod tests {
 
    #[test]
    fn supports_and_ready_require_all_hooks_per_kind() {
-      {
-         let _guard = test_hooks(false, false, false);
-         assert!(!supports(IdleKind::DmCall));
-         assert!(!supports(IdleKind::GuildAfk));
-         assert!(!ready());
-      }
-      {
-         let _guard = test_hooks(true, false, false);
-         assert!(supports(IdleKind::DmCall));
-         assert!(!supports(IdleKind::GuildAfk));
-         assert!(ready());
-      }
-      {
-         let _guard = test_hooks(false, true, false);
-         assert!(!supports(IdleKind::DmCall));
-         assert!(!supports(IdleKind::GuildAfk));
-         assert!(!ready());
-      }
-      {
-         let _guard = test_hooks(false, false, true);
-         assert!(!supports(IdleKind::DmCall));
-         assert!(!supports(IdleKind::GuildAfk));
-         assert!(!ready());
-      }
-      {
-         let _guard = test_hooks(false, true, true);
-         assert!(!supports(IdleKind::DmCall));
-         assert!(supports(IdleKind::GuildAfk));
-         assert!(ready());
-      }
-      {
-         let _guard = test_hooks(true, true, true);
-         assert!(supports(IdleKind::DmCall));
-         assert!(supports(IdleKind::GuildAfk));
-         assert!(ready());
+      for dm in [false, true] {
+         for afk_move in [false, true] {
+            for afk_disconnect in [false, true] {
+               let _guard = test_hooks(dm, afk_move, afk_disconnect);
+               let afk = afk_move && afk_disconnect;
+               assert_eq!(supports(IdleKind::DmCall), dm);
+               assert_eq!(supports(IdleKind::GuildAfk), afk);
+               assert_eq!(ready(), dm || afk);
+            }
+         }
       }
    }
 
@@ -366,6 +542,15 @@ mod tests {
          assert!(!is_disabled(IdleKind::GuildAfk));
       }
       {
+         let _guard = test_hooks(true, false, true);
+         set_disabled([IdleKind::DmCall, IdleKind::GuildAfk]);
+         assert!(is_disabled(IdleKind::DmCall));
+         assert!(!is_disabled(IdleKind::GuildAfk));
+         set_disabled([]);
+         assert!(!is_disabled(IdleKind::DmCall));
+         assert!(!is_disabled(IdleKind::GuildAfk));
+      }
+      {
          let _guard = test_hooks(false, true, true);
          set_disabled([IdleKind::DmCall, IdleKind::GuildAfk]);
          assert!(!is_disabled(IdleKind::DmCall));
@@ -373,5 +558,210 @@ mod tests {
          set_disabled([]);
          assert!(!is_disabled(IdleKind::GuildAfk));
       }
+      {
+         let _guard = test_hooks(true, true, true);
+         set_disabled([
+            IdleKind::DmCall,
+            IdleKind::DmCall,
+            IdleKind::GuildAfk,
+            IdleKind::GuildAfk,
+         ]);
+         assert!(is_disabled(IdleKind::DmCall));
+         assert!(is_disabled(IdleKind::GuildAfk));
+         set_disabled([IdleKind::DmCall]);
+         assert!(is_disabled(IdleKind::DmCall));
+         assert!(!is_disabled(IdleKind::GuildAfk));
+         set_disabled([IdleKind::GuildAfk, IdleKind::GuildAfk]);
+         assert!(!is_disabled(IdleKind::DmCall));
+         assert!(is_disabled(IdleKind::GuildAfk));
+         set_disabled([]);
+         assert!(!is_disabled(IdleKind::DmCall));
+         assert!(!is_disabled(IdleKind::GuildAfk));
+      }
+   }
+
+   #[test]
+   fn validate_targets_rejects_aliases_without_blocking_independent_failures() {
+      let afk = |move_cb, disconnect| {
+         Ok(call_idle::GuildAfk {
+            move_cb,
+            disconnect,
+         })
+      };
+
+      let (dm, guild) = validate_targets(Ok(0x1000), afk(0x2000, 0x3000));
+      assert_eq!(dm, Ok(0x1000));
+      assert!(guild.is_ok());
+
+      let (dm, guild) = validate_targets(Err("missing".to_owned()), afk(0x2000, 0x3000));
+      assert!(dm.is_err());
+      assert!(guild.is_ok());
+
+      let (dm, guild) = validate_targets(Ok(0x1000), Err("missing".to_owned()));
+      assert_eq!(dm, Ok(0x1000));
+      assert!(guild.is_err());
+
+      let (dm, guild) = validate_targets(Ok(0x1000), afk(0x2000, 0x2000));
+      assert_eq!(dm, Ok(0x1000));
+      assert!(guild.is_err());
+
+      let (dm, guild) = validate_targets(Ok(0x2000), afk(0x2000, 0x3000));
+      assert!(dm.is_err());
+      assert!(guild.is_err());
+
+      let (dm, guild) = validate_targets(Ok(0x3000), afk(0x2000, 0x3000));
+      assert!(dm.is_err());
+      assert!(guild.is_err());
+
+      let (dm, guild) = validate_targets(Ok(0x2000), afk(0x2000, 0x2000));
+      assert!(dm.is_err());
+      assert!(guild.is_err());
+   }
+
+   fn reset_shim_counters() {
+      DM_CALLS.store(0, Ordering::Release);
+      AFK_MOVE_CALLS.store(0, Ordering::Release);
+      AFK_DISCONNECT_CALLS.store(0, Ordering::Release);
+      for slot in &DM_ARGS {
+         slot.store(0, Ordering::Release);
+      }
+      for slot in &AFK_MOVE_ARGS {
+         slot.store(0, Ordering::Release);
+      }
+      for slot in &AFK_DISCONNECT_ARGS {
+         slot.store(0, Ordering::Release);
+      }
+   }
+
+   fn call_dm_shim(arg0: usize, arg1: usize, arg2: usize, arg3: usize) -> [u64; 2] {
+      let mut out = [u64::MAX; 2];
+      // SAFETY: caller installs `fake_dm_idle` in `DM_IDLE`, and `out` is valid.
+      unsafe { invoke_dm_idle_shim(arg0, arg1, arg2, arg3, &raw mut out) };
+      out
+   }
+
+   #[test]
+   fn dm_idle_shim_forwards_or_suppresses() {
+      let _guard = test_hook_addrs(fake_dm_idle as *const () as usize, 1, 1);
+      reset_shim_counters();
+
+      // Passthrough with suppression off.
+      assert_eq!(
+         call_dm_shim(0x11, 0x2222_3333_4444_5555, 0x3333_4444_5555_6666, 0x44),
+         [DM_EXPECTED_TAG, DM_EXPECTED_CHANNEL]
+      );
+      assert_eq!(DM_CALLS.load(Ordering::Acquire), 1);
+      assert_eq!(
+         DM_ARGS.each_ref().map(|slot| slot.load(Ordering::Acquire)),
+         [0x11, 0x2222_3333_4444_5555, 0x3333_4444_5555_6666, 0x44]
+      );
+
+      // Guild AFK suppression does not suppress DM call idle.
+      set_disabled([IdleKind::GuildAfk]);
+      assert_eq!(
+         call_dm_shim(0x55, 0x66, 0x77, 0x88),
+         [DM_EXPECTED_TAG, DM_EXPECTED_CHANNEL]
+      );
+      assert_eq!(DM_CALLS.load(Ordering::Acquire), 2);
+      assert_eq!(
+         DM_ARGS.each_ref().map(|slot| slot.load(Ordering::Acquire)),
+         [0x55, 0x66, 0x77, 0x88]
+      );
+
+      // DM call suppression returns `(0, 0)` without calling original.
+      set_disabled([IdleKind::DmCall]);
+      assert_eq!(
+         call_dm_shim(0xAA, 0xBBBB_CCCC_DDDD_EEEE, 0xCCCC_DDDD_EEEE_FFFF, 0xDD),
+         [0, 0]
+      );
+      assert_eq!(DM_CALLS.load(Ordering::Acquire), 2);
+
+      // Both suppressed, then restored.
+      set_disabled([IdleKind::DmCall, IdleKind::GuildAfk]);
+      assert_eq!(call_dm_shim(1, 2, 3, 4), [0, 0]);
+      assert_eq!(DM_CALLS.load(Ordering::Acquire), 2);
+
+      set_disabled([]);
+      assert_eq!(
+         call_dm_shim(0xA1, 0xA2, 0xA3, 0xA4),
+         [DM_EXPECTED_TAG, DM_EXPECTED_CHANNEL]
+      );
+      assert_eq!(DM_CALLS.load(Ordering::Acquire), 3);
+   }
+
+   #[test]
+   fn guild_afk_shims_forward_or_suppress() {
+      type Void6 = extern "C" fn(usize, usize, usize, usize, usize, usize);
+
+      let _guard = test_hook_addrs(
+         1,
+         fake_afk_move as *const () as usize,
+         fake_afk_disconnect as *const () as usize,
+      );
+      reset_shim_counters();
+
+      // SAFETY: the naked shims forward untouched to `fake_afk_*` when
+      // unsuppressed and return `()` immediately when suppressed.
+      let call_move: Void6 =
+         unsafe { std::mem::transmute::<extern "C" fn(), Void6>(afk_move_shim) };
+      let call_disconnect: Void6 =
+         unsafe { std::mem::transmute::<extern "C" fn(), Void6>(afk_disconnect_shim) };
+
+      // Passthrough with suppression off.
+      call_move(1, 2, 3, 4, 5, 6);
+      call_disconnect(10, 20, 30, 40, 50, 60);
+      assert_eq!(AFK_MOVE_CALLS.load(Ordering::Acquire), 1);
+      assert_eq!(
+         AFK_MOVE_ARGS
+            .each_ref()
+            .map(|slot| slot.load(Ordering::Acquire)),
+         [1, 2, 3, 4, 5, 6]
+      );
+      assert_eq!(AFK_DISCONNECT_CALLS.load(Ordering::Acquire), 1);
+      assert_eq!(
+         AFK_DISCONNECT_ARGS
+            .each_ref()
+            .map(|slot| slot.load(Ordering::Acquire)),
+         [10, 20, 30, 40, 50, 60]
+      );
+
+      // DM call suppression does not suppress guild AFK callbacks.
+      set_disabled([IdleKind::DmCall]);
+      call_move(7, 8, 9, 10, 11, 12);
+      call_disconnect(13, 14, 15, 16, 17, 18);
+      assert_eq!(AFK_MOVE_CALLS.load(Ordering::Acquire), 2);
+      assert_eq!(
+         AFK_MOVE_ARGS
+            .each_ref()
+            .map(|slot| slot.load(Ordering::Acquire)),
+         [7, 8, 9, 10, 11, 12]
+      );
+      assert_eq!(AFK_DISCONNECT_CALLS.load(Ordering::Acquire), 2);
+      assert_eq!(
+         AFK_DISCONNECT_ARGS
+            .each_ref()
+            .map(|slot| slot.load(Ordering::Acquire)),
+         [13, 14, 15, 16, 17, 18]
+      );
+
+      // Guild AFK suppression returns early without calling originals.
+      set_disabled([IdleKind::GuildAfk]);
+      call_move(91, 92, 93, 94, 95, 96);
+      call_disconnect(81, 82, 83, 84, 85, 86);
+      assert_eq!(AFK_MOVE_CALLS.load(Ordering::Acquire), 2);
+      assert_eq!(AFK_DISCONNECT_CALLS.load(Ordering::Acquire), 2);
+
+      // Both suppressed, then restored.
+      set_disabled([IdleKind::DmCall, IdleKind::GuildAfk]);
+      call_move(1, 2, 3, 4, 5, 6);
+      call_disconnect(1, 2, 3, 4, 5, 6);
+      assert_eq!(AFK_MOVE_CALLS.load(Ordering::Acquire), 2);
+      assert_eq!(AFK_DISCONNECT_CALLS.load(Ordering::Acquire), 2);
+
+      set_disabled([]);
+      call_move(21, 22, 23, 24, 25, 26);
+      call_disconnect(31, 32, 33, 34, 35, 36);
+      assert_eq!(AFK_MOVE_CALLS.load(Ordering::Acquire), 3);
+      assert_eq!(AFK_DISCONNECT_CALLS.load(Ordering::Acquire), 3);
    }
 }

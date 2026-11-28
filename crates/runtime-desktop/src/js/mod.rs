@@ -200,8 +200,11 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
       counts::hide(hidden.iter().map(|&(.., count)| count));
 
       let mut idle = registry.call_idle.borrow_mut();
+      let before = idle.len();
       idle.retain(|(_, plugin, _)| plugin != name);
-      call_idle::set_disabled(idle.iter().map(|&(.., kind)| kind));
+      if idle.len() != before {
+         call_idle::set_disabled(idle.iter().map(|&(.., kind)| kind));
+      }
    }
 
    themes::unload(name);

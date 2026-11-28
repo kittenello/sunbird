@@ -213,12 +213,12 @@ pub(crate) unsafe fn hook_sret<F: Copy>(
 
 /// Attaches `detour` to `func` using a pre-resolved
 /// [`phoenix_sigs::desktop::HookPoint`], calling `publish(Some(original))`
-/// before [`Image::swap_words`] on slot hooks (and `publish(None)` if the swap
-/// fails) or after [`Image::hook_entry`] on entry hooks.
+/// before patching the entry or pointer slots (and `publish(None)` if the patch
+/// fails).
 ///
 /// # Safety
 ///
-/// As for [`Image::hook_entry`] and [`Image::swap_words`].
+/// As for [`Image::hook_entry_with`] and [`Image::swap_words`].
 #[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
 pub(crate) unsafe fn attach_hook_point(
    image: &Image<'static>,
@@ -231,11 +231,23 @@ pub(crate) unsafe fn attach_hook_point(
 
    match point {
       HookPoint::Entry(prologue) => {
+         let mut published = false;
          // SAFETY: forwarded from the caller.
-         let trampoline = unsafe { image.hook_entry(func, prologue.pattern, prologue.len, detour) }
-            .map_err(|err| format!("{func:#x}: {err}"))?;
-         publish(Some(trampoline));
-         Ok(trampoline)
+         let result = unsafe {
+            image.hook_entry_with(func, prologue.pattern, prologue.len, detour, |trampoline| {
+               published = true;
+               publish(Some(trampoline));
+            })
+         };
+         match result {
+            Ok(trampoline) => Ok(trampoline),
+            Err(err) => {
+               if published {
+                  publish(None);
+               }
+               Err(format!("{func:#x}: {err}"))
+            },
+         }
       },
       HookPoint::Slots(slots) => {
          let writes = slots
@@ -324,7 +336,13 @@ pub fn prepare() -> Result<(), Error> {
    feature("badges", || badges::install(&image, &ix));
    feature("emoji", || emoji::install(&image, &ix));
    #[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
-   feature("call_idle", || call_idle::install(&image, &ix));
+   {
+      let idle = call_idle::locate(&image, &ix);
+      feature("call_idle_dm", || call_idle::install_dm(&image, idle.dm));
+      feature("call_idle_afk", || {
+         call_idle::install_guild_afk(&image, idle.guild_afk);
+      });
+   }
    #[cfg(windows)]
    feature("gpui_theme", || gpui_theme::install(&image));
    feature("os_redraw", || <os::Os as os::DesktopOs>::install(&image));
@@ -805,4 +823,114 @@ fn update_macos_loader(
          failed_plugins.join("; ")
       )
    })
+}
+
+#[cfg(all(test, target_arch = "x86_64", not(target_os = "macos")))]
+mod attach_tests {
+   use std::{
+      borrow::Cow,
+      sync::atomic::{
+         AtomicUsize,
+         Ordering,
+      },
+   };
+
+   use phoenix_hook::{
+      image::{
+         Image,
+         Segment,
+      },
+      pattern::Pattern,
+   };
+   use phoenix_sigs::desktop::{
+      HookPoint,
+      Prologue,
+   };
+
+   use super::attach_hook_point;
+
+   #[test]
+   fn attach_hook_point_publishes_before_patch_and_rolls_back_on_error() {
+      let image = Image {
+         path:            String::new(),
+         build_id:        None,
+         segments:        vec![Segment {
+            addr:       0x1000,
+            bytes:      Cow::Owned(vec![0x90u8; 14]),
+            executable: true,
+            writable:   false,
+         }],
+         eh_frame_hdr:    None,
+         arm_exidx:       None,
+         pdata:           None,
+         pointer_width:   8,
+         function_starts: None,
+      };
+      let matching = HookPoint::Entry(Prologue {
+         pattern: Pattern::new("90 90 90 90 90 90 90 90 90 90 90 90 90 90"),
+         len:     14,
+      });
+
+      // Entry hook publishes the trampoline before `write_code`, then rolls back
+      // to `None` when `write_code` fails on the 14-byte segment tail.
+      let mut events = Vec::new();
+      // SAFETY: `write_code` fails before patching because `0x1008..0x1010` is unmapped.
+      let err = unsafe {
+         attach_hook_point(&image, 0x1000, &matching, 0x5678, |orig| {
+            events.push(orig);
+         })
+      };
+      assert!(err.is_err());
+      assert_eq!(events.len(), 2);
+      assert!(events[0].is_some_and(|addr| addr != 0));
+      assert_eq!(events[1], None);
+
+      // Prologue mismatch fails before publishing, so `publish` is never called.
+      let mismatch = HookPoint::Entry(Prologue {
+         pattern: Pattern::new("CC CC CC CC CC CC CC CC CC CC CC CC CC CC"),
+         len:     14,
+      });
+      let mut mismatch_events = Vec::new();
+      // SAFETY: fails at pattern check without writing anything.
+      let err = unsafe {
+         attach_hook_point(&image, 0x1000, &mismatch, 0x5678, |orig| {
+            mismatch_events.push(orig);
+         })
+      };
+      assert!(err.is_err());
+      assert_eq!(mismatch_events, []);
+
+      // Slot hook publishes `Some(func)` before `swap_words` and updates the slot.
+      let slot = Box::new(AtomicUsize::new(0xDEAD));
+      let slot_addr = std::ptr::from_ref(slot.as_ref()) as usize;
+      let mut slot_events = Vec::new();
+      // SAFETY: `slot` is an aligned atomic word owned by this test.
+      let ok = unsafe {
+         attach_hook_point(
+            &image,
+            0xDEAD,
+            &HookPoint::Slots(vec![slot_addr]),
+            0xBEEF,
+            |orig| slot_events.push(orig),
+         )
+      };
+      assert_eq!(ok, Ok(0xDEAD));
+      assert_eq!(slot_events, [Some(0xDEAD)]);
+      assert_eq!(slot.load(Ordering::Acquire), 0xBEEF);
+
+      // Unmapped slot fails `swap_words` and rolls back `publish` to `None`.
+      let mut failed_slot_events = Vec::new();
+      // SAFETY: `0x1000` is unmapped, so `swap_words` rejects it before writing.
+      let err = unsafe {
+         attach_hook_point(
+            &image,
+            0xDEAD,
+            &HookPoint::Slots(vec![0x1000]),
+            0xBEEF,
+            |orig| failed_slot_events.push(orig),
+         )
+      };
+      assert!(err.is_err());
+      assert_eq!(failed_slot_events, [Some(0xDEAD), None]);
+   }
 }

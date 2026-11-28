@@ -473,6 +473,7 @@ impl Engine {
          return;
       };
       let source = loaded.source.as_str();
+      let mut ran = false;
       let outcome = (name != CONSOLE)
          .then_some(source)
          .ok_or_else(|| Error::Js(format!("the name {CONSOLE} belongs to the debug shell")))
@@ -487,6 +488,7 @@ impl Engine {
                .map_err(|err| Error::Js(err.to_string()))
          })
          .and_then(|permissions| {
+            ran = true;
             let permissions = Arc::new(permissions);
             self.with(|ctx| {
                let run = || -> rquickjs::Result<()> {
@@ -496,6 +498,9 @@ impl Engine {
                run().catch(&ctx).map_err(js_error)
             })
          });
+      if outcome.is_err() && ran {
+         self.unload(name);
+      }
       let Some(loaded) = self.plugins.get_mut(name) else {
          return;
       };
@@ -874,7 +879,9 @@ fn api<'js>(
       api.set("messages", messages)?;
    }
    api.set("log", log_object(ctx, plugin)?)?;
-   api.set("storage", storage(ctx, plugin)?)?;
+   if STATE.get().is_some() {
+      api.set("storage", storage(ctx, plugin)?)?;
+   }
    api.set("settings", settings_object(ctx, plugin)?)?;
    let name = plugin.to_owned();
    api.set(
@@ -1077,5 +1084,63 @@ mod tests {
    fn a_missing_directory_has_no_plugins() {
       let dir = std::env::temp_dir().join("phoenix-installed-missing-directory");
       assert_eq!(installed(&dir).unwrap(), Vec::<(String, String)>::new());
+   }
+
+   #[test]
+   fn eval_failure_cleans_up_partial_registrations() {
+      let mut engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
+      engine.install(
+         "failing",
+         "// @permissions discord\n\
+          phoenix.settings.define({ flag: { type: 'switch', title: 'Flag', default: true } });\n\
+          phoenix.onUnload(() => {});\n\
+          phoenix.discord.onRequest({ pathPrefix: '/eval-cleanup-test' }, () => {});\n\
+          throw new Error('startup boom');"
+            .to_owned(),
+      );
+
+      let info = engine
+         .plugins()
+         .into_iter()
+         .find(|plugin| plugin.name == "failing")
+         .expect("failing plugin recorded");
+      assert!(
+         matches!(info.state, PluginState::Failed(ref err) if err.contains("startup boom")),
+         "unexpected state: {:?}",
+         info.state
+      );
+      assert!(info.settings.is_empty());
+      assert_eq!(
+         discord::matching_request_hooks("GET", "/eval-cleanup-test"),
+         Vec::<u64>::new()
+      );
+      engine.with(|ctx| {
+         assert!(granted(&ctx, "failing").is_none());
+         let registry = ctx.userdata::<Registry<'_>>().expect("registry");
+         assert!(!registry.defined.borrow().contains_key("failing"));
+         assert!(!registry.unloads.borrow().contains_key("failing"));
+         assert!(registry.request_hooks.borrow().is_empty());
+      });
+   }
+
+   #[test]
+   fn rejected_console_plugin_name_keeps_console_grants() {
+      let mut engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
+      assert_eq!(engine.evaluate("1 + 1").expect("console eval"), "2");
+      engine.plugins.insert(
+         CONSOLE.to_owned(),
+         Loaded::new("1;".to_owned(), Origin::Installed),
+      );
+      engine.eval(CONSOLE);
+
+      let info = engine
+         .plugins()
+         .into_iter()
+         .find(|plugin| plugin.name == CONSOLE)
+         .expect("console plugin entry recorded");
+      assert!(matches!(info.state, PluginState::Failed(_)));
+      engine.with(|ctx| {
+         assert!(granted(&ctx, CONSOLE).is_some());
+      });
    }
 }
