@@ -10,10 +10,12 @@
 
 mod accessories;
 mod badges;
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
+mod call_idle;
 mod composer;
 mod config;
 mod context_menu;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
 mod counts;
 mod discord;
 mod discord_version;
@@ -209,6 +211,48 @@ pub(crate) unsafe fn hook_sret<F: Copy>(
    Some(unsafe { std::mem::transmute_copy::<usize, F>(&orig) })
 }
 
+/// Attaches `detour` to `func` using a pre-resolved
+/// [`phoenix_sigs::desktop::HookPoint`], calling `publish(Some(original))`
+/// before [`Image::swap_words`] on slot hooks (and `publish(None)` if the swap
+/// fails) or after [`Image::hook_entry`] on entry hooks.
+///
+/// # Safety
+///
+/// As for [`Image::hook_entry`] and [`Image::swap_words`].
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
+pub(crate) unsafe fn attach_hook_point(
+   image: &Image<'static>,
+   func: usize,
+   point: &phoenix_sigs::desktop::HookPoint,
+   detour: usize,
+   mut publish: impl FnMut(Option<usize>),
+) -> Result<usize, String> {
+   use phoenix_sigs::desktop::HookPoint;
+
+   match point {
+      HookPoint::Entry(prologue) => {
+         // SAFETY: forwarded from the caller.
+         let trampoline = unsafe { image.hook_entry(func, prologue.pattern, prologue.len, detour) }
+            .map_err(|err| format!("{func:#x}: {err}"))?;
+         publish(Some(trampoline));
+         Ok(trampoline)
+      },
+      HookPoint::Slots(slots) => {
+         let writes = slots
+            .iter()
+            .map(|&slot| (slot, detour))
+            .collect::<Vec<(usize, usize)>>();
+         publish(Some(func));
+         // SAFETY: forwarded from the caller.
+         if let Err(err) = unsafe { image.swap_words(&writes) } {
+            publish(None);
+            return Err(format!("{func:#x}: {err}"));
+         }
+         Ok(func)
+      },
+   }
+}
+
 /// The target and its swapped gateway registry, once [`prepare`] hooked them.
 static PREPARED: Mutex<Option<(Image<'static>, &'static GatewayRegistry)>> = Mutex::new(None);
 
@@ -267,7 +311,7 @@ pub fn prepare() -> Result<(), Error> {
    if let Some(header) = header {
       feature("headers", || headers::install(&image, header));
       feature("message", || message::install(&image));
-      #[cfg(target_arch = "x86_64")]
+      #[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
       feature("counts", || counts::install(&image));
    } else {
       #[cfg(target_os = "macos")]
@@ -279,6 +323,8 @@ pub fn prepare() -> Result<(), Error> {
    feature("toolbar", || toolbar::install(&image));
    feature("badges", || badges::install(&image, &ix));
    feature("emoji", || emoji::install(&image, &ix));
+   #[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
+   feature("call_idle", || call_idle::install(&image, &ix));
    #[cfg(windows)]
    feature("gpui_theme", || gpui_theme::install(&image));
    feature("os_redraw", || <os::Os as os::DesktopOs>::install(&image));

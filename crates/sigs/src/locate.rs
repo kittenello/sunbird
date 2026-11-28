@@ -2,6 +2,8 @@
 //! every binary of its [`Family`], whatever the ISA.
 
 #[cfg(any(target_arch = "x86_64", target_os = "macos"))]
+pub mod call_idle;
+#[cfg(any(target_arch = "x86_64", target_os = "macos"))]
 pub mod message;
 #[cfg(any(target_arch = "x86_64", target_os = "macos"))]
 pub mod settings;
@@ -167,6 +169,23 @@ pub const LOCATORS: &[Locator] = &[
          })
       },
    },
+   #[cfg(any(target_arch = "x86_64", target_os = "macos"))]
+   Locator {
+      name:     "call idle",
+      families: DESKTOP,
+      run:      |ix| {
+         if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+            return Ok("x86-64 only".to_owned());
+         }
+         let found = call_idle::call_idle(ix)?;
+         Ok(format!(
+            "dm {}, afk_move {}, afk_disconnect {}",
+            hook_point(ix, found.dm_idle)?,
+            hook_point(ix, found.afk_move)?,
+            hook_point(ix, found.afk_disconnect)?
+         ))
+      },
+   },
 ];
 
 /// The `ClientAccessGate` read the runtime makes answer "no gate". The
@@ -245,6 +264,27 @@ fn hookable(ix: &Index<'_>, func: usize) -> Found<String> {
       crate::index::Isa::X86_64 { .. } => {
          crate::desktop::entry_prologue(ix.image, func)
             .map(|prologue| format!("{func:#x} (prologue {})", prologue.len))
+      },
+      _ => Ok(format!("{func:#x}")),
+   }
+}
+
+/// `func` with either its movable x86-64 entry prologue or the pointer slots
+/// `desktop::hook_point` swaps when the entry cannot move.
+#[cfg(any(target_arch = "x86_64", target_os = "macos"))]
+fn hook_point(ix: &Index<'_>, func: usize) -> Found<String> {
+   match ix.isa {
+      crate::index::Isa::X86_64 { .. } => {
+         crate::desktop::hook_point(ix.image, func).map(|point| {
+            match point {
+               crate::desktop::HookPoint::Entry(prologue) => {
+                  format!("{func:#x} (prologue {})", prologue.len)
+               },
+               crate::desktop::HookPoint::Slots(slots) => {
+                  format!("{func:#x} (slots {slots:x?})")
+               },
+            }
+         })
       },
       _ => Ok(format!("{func:#x}")),
    }
