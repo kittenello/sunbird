@@ -1217,10 +1217,13 @@ declare namespace Phoenix {
     authorize(options: AuthorizeOptions): Promise<string>;
     /// Intercepts outgoing Discord API calls matching `filter` (evaluated in Rust so non-matching
     /// calls never enter JS). Return `false` to drop the request, `{ body }` to replace its body,
-    /// or nothing to pass it through unchanged.
+    /// or nothing to pass it through unchanged. Dropping a message send or edit marks it failed.
+    /// On desktop the result may be a Promise: the request waits for it (without holding a
+    /// thread) up to 60s and is dropped after that, and the client's later messages queue behind
+    /// it. Mobile sends the request on unchanged while a Promise is pending.
     onRequest(
       filter: RequestFilter,
-      handler: (req: InterceptedRequest) => RequestHookResult
+      handler: (req: InterceptedRequest) => RequestHookResult | Promise<RequestHookResult>
     ): Remover;
     /// Intercepts incoming Discord API responses matching `filter` (evaluated in Rust so
     /// non-matching replies never enter JS). May return `{ body }` or `{ status, body }` to

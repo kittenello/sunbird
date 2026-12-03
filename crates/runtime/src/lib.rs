@@ -59,8 +59,10 @@ pub mod update;
 pub mod wasm;
 
 pub use platform::{
+   Align,
    BannerPicture,
    ButtonSpec,
+   ButtonStyle,
    ChoiceSpec,
    Decoration,
    Face,
@@ -73,8 +75,6 @@ pub use platform::{
    LookError,
    MountSlot,
    Notice,
-   Align,
-   ButtonStyle,
    PageEvent,
    PageKind,
    PageNode,
@@ -82,15 +82,15 @@ pub use platform::{
    PanelButtonSpec,
    PanelSpec,
    Picker,
-   ProgressSpec,
    Piece,
-   Space,
-   TextStyle,
-   ThemeInfo,
    Platform,
+   ProgressSpec,
    Rendered,
    ShortcutSpec,
+   Space,
    TapModifiers,
+   TextStyle,
+   ThemeInfo,
    Tweak,
    UiRefusal,
    WasmAction,
@@ -384,9 +384,11 @@ pub enum Chosen {
 /// The engine when no other thread holds it, for callers that must not wait.
 pub fn try_engine() -> Option<std::sync::MutexGuard<'static, js::Engine>> {
    STATE.get()?.js.try_lock().map_or_else(
-      |err| match err {
-         std::sync::TryLockError::Poisoned(poisoned) => Some(poisoned.into_inner()),
-         std::sync::TryLockError::WouldBlock => None,
+      |err| {
+         match err {
+            std::sync::TryLockError::Poisoned(poisoned) => Some(poisoned.into_inner()),
+            std::sync::TryLockError::WouldBlock => None,
+         }
       },
       Some,
    )
@@ -402,33 +404,21 @@ pub fn engine() -> Option<std::sync::MutexGuard<'static, js::Engine>> {
    )
 }
 
-/// Runs matching `phoenix.discord.onRequest` hooks on an outgoing Discord API
-/// request.
-#[must_use]
-pub fn intercept_request(
-   matched: &[u64],
+/// Runs the matching wasm `on-request` hooks on what the JS hooks' `js`
+/// action left of an outgoing Discord API request.
+fn after_js_hooks(
+   js: discord::RequestAction,
+   wasm: &[u64],
    method: &str,
    path: &str,
    body: &[u8],
 ) -> discord::RequestAction {
-   let (wasm, matched) = matched
-      .iter()
-      .partition::<Vec<u64>, _>(|id| *id & wasm::OWNED != 0);
-   let js = if matched.is_empty() {
-      discord::RequestAction::Pass
-   } else {
-      engine().map_or(discord::RequestAction::Pass, |engine| {
-         engine.intercept_request(&matched, method, path, body)
-      })
-   };
    if !wasm.is_empty() {
       return match js {
          discord::RequestAction::Drop => discord::RequestAction::Drop,
-         discord::RequestAction::Pass => {
-            wasm::imports::intercept_request(&wasm, method, path, body)
-         },
+         discord::RequestAction::Pass => wasm::imports::intercept_request(wasm, method, path, body),
          discord::RequestAction::Replace(body) => {
-            match wasm::imports::intercept_request(&wasm, method, path, &body) {
+            match wasm::imports::intercept_request(wasm, method, path, &body) {
                discord::RequestAction::Pass => discord::RequestAction::Replace(body),
                other => other,
             }
@@ -898,7 +888,9 @@ pub fn uninstall(name: &str) -> Result<Uninstalled, Error> {
          return Ok(Uninstalled::Removed);
       };
       let choices = wasm::choices(&state.choices_path(), name).map_err(Error::Wasm)?;
-      host.load(name, bundled.to_vec(), choices).map_err(Error::Wasm)?;
+      host
+         .load(name, bundled.to_vec(), choices)
+         .map_err(Error::Wasm)?;
       return Ok(Uninstalled::RestoredBundled);
    }
    let file = state.plugins_dir().join(format!("{name}.js"));
@@ -1010,7 +1002,11 @@ pub fn start_hooked(
    let mut plugins = js::load_plugins(state, js)?;
    match wasm::start(&state.home) {
       Ok(host) => {
-         plugins.extend(host.load_installed(&state.plugins_dir(), &state.choices_path(), components));
+         plugins.extend(host.load_installed(
+            &state.plugins_dir(),
+            &state.choices_path(),
+            components,
+         ));
       },
       Err(err) => log::error!("wasm plugins are off: {err}"),
    }

@@ -38,6 +38,7 @@ use phoenix_runtime::{
       AUTHORIZE_TIMEOUT,
       Authorization,
       DiscordError,
+      Observed,
       RequestAction,
       api_path,
       log_response_headers,
@@ -651,38 +652,93 @@ unsafe fn read_headers(map: &RawHeaderMap) -> Vec<(String, String)> {
    out
 }
 
+/// The request fields the hooks read.
+struct Fields<'a> {
+   method:  String,
+   url:     String,
+   headers: Vec<(String, String)>,
+   body:    &'a [u8],
+}
+
+/// # Safety
+///
+/// `req` is a live request laid out as `layout` says.
+unsafe fn fields<'a>(req: *mut c_void, layout: http::RequestLayout) -> Fields<'a> {
+   // SAFETY: forwarded from the caller.
+   let req = unsafe { HostRequest::at(req, layout) };
+   Fields {
+      // SAFETY: reading live fields of `req`.
+      url:     unsafe { read_str(req.url) }.unwrap_or_default().to_owned(),
+      method:  unsafe { read_method(req.method) }.into_owned(),
+      headers: unsafe { read_headers(req.headers) },
+      body:    if req.body.tag == 1 {
+         // SAFETY: `tag == 1` is `Body::Bytes(RawBytes)`.
+         unsafe { read_bytes(&req.body.bytes) }
+      } else {
+         &[]
+      },
+   }
+}
+
 unsafe fn send_detour(self_ptr: *const c_void, req: *mut c_void) -> RawPinnedFuture {
    let installed = INSTALLED
       .get()
       .expect("send_detour only runs after INSTALLED is set");
-
-   let mut watched = None;
-
-   if !req.is_null()
-      && panic::catch_unwind(AssertUnwindSafe(|| {
+   let observed = if req.is_null() {
+      None
+   } else {
+      panic::catch_unwind(AssertUnwindSafe(|| {
          // SAFETY: `req` is a live owned `TransportRequest` passed by
          // `libdiscord_http`, laid out as the locator found.
-         let req_ref = unsafe { HostRequest::at(req, installed.request) };
-         // SAFETY: reading live fields of `req_ref`.
-         let url = unsafe { read_str(req_ref.url) }
-            .unwrap_or_default()
-            .to_owned();
-         let method = unsafe { read_method(req_ref.method) }.into_owned();
-         let headers = unsafe { read_headers(req_ref.headers) };
-         let body = if req_ref.body.tag == 1 {
-            // SAFETY: `tag == 1` is `Body::Bytes(RawBytes)`.
-            unsafe { read_bytes(&req_ref.body.bytes) }
-         } else {
-            &[]
-         };
+         let req = unsafe { fields(req, installed.request) };
+         observe(&req.method, &req.url, &req.headers, req.body)
+      }))
+      .inspect_err(|_| log::error!("discord desktop: send_detour panicked"))
+      .ok()
+   };
+   let action = match observed {
+      None => RequestAction::Pass,
+      Some((Observed::Now(action), sent)) => with_sent(action, sent),
+      // SAFETY: `req` is the live request `send` was handed to own.
+      Some((Observed::Later(later), sent)) => {
+         match unsafe { deferred::wrap(self_ptr, req, later, sent) } {
+            Ok(future) => return future,
+            Err(sent) => with_sent(RequestAction::Pass, sent),
+         }
+      },
+   };
+   // SAFETY: as above.
+   unsafe { finish(self_ptr, req, action) }
+}
 
-         match observe(&method, &url, &headers, body) {
+/// Applies the hooks' `action` to `req` and hands it to Discord's `send`.
+///
+/// # Safety
+///
+/// `req` is null or a live request `send` may own, which this consumes.
+unsafe fn finish(
+   self_ptr: *const c_void,
+   req: *mut c_void,
+   action: RequestAction,
+) -> RawPinnedFuture {
+   let installed = INSTALLED
+      .get()
+      .expect("send_detour only runs after INSTALLED is set");
+   let mut watched = None;
+   if !req.is_null()
+      && panic::catch_unwind(AssertUnwindSafe(|| {
+         // SAFETY: forwarded from the caller.
+         let mut req_ref = unsafe { HostRequest::at(req, installed.request) };
+         match action {
             RequestAction::Pass => {},
             RequestAction::Drop => {
-               // Zeroing `url.len` keeps the host's `String` capacity/pointer
-               // intact so `Url::parse("")` fails cleanly with zero network I/O
-               // and the host drops every owned field with its own allocator.
-               req_ref.url.len = 0;
+               if !fail_message(&mut req_ref) {
+                  // Zeroing `url.len` keeps the host's `String`
+                  // capacity/pointer intact so `Url::parse("")` fails cleanly
+                  // with zero network I/O and the host drops every owned field
+                  // with its own allocator.
+                  req_ref.url.len = 0;
+               }
                return;
             },
             RequestAction::Replace(new_body) => {
@@ -700,21 +756,17 @@ unsafe fn send_detour(self_ptr: *const c_void, req: *mut c_void) -> RawPinnedFut
                }
             },
          }
-
          if installed.poll.is_some() {
-            let sent = if req_ref.body.tag == 1 {
-               // SAFETY: `tag == 1` is `Body::Bytes`, the original or the one
-               // a hook just put in its place.
-               unsafe { read_bytes(&req_ref.body.bytes) }
-            } else {
-               &[]
-            };
+            // SAFETY: the body is the original or the one a hook just put in
+            // its place.
+            let sent = unsafe { fields(req, installed.request) };
             watched = watch_logged(
-               &method,
-               &url,
-               &headers,
-               sent,
-               commands::watch(&method, &url).or_else(|| watch_response(&method, &url)),
+               &sent.method,
+               &sent.url,
+               &sent.headers,
+               sent.body,
+               commands::watch(&sent.method, &sent.url)
+                  .or_else(|| watch_response(&sent.method, &sent.url)),
             );
          }
       }))
@@ -733,6 +785,208 @@ unsafe fn send_detour(self_ptr: *const c_void, req: *mut c_void) -> RawPinnedFut
    }
 
    future
+}
+
+/// A request held back until its `onRequest` promises settle: a `dyn Future`
+/// that is pending until then, and then polls the future Discord's own `send`
+/// makes from the request as the hooks left it.
+mod deferred {
+   use std::{
+      ffi::c_void,
+      ptr,
+      task::Context,
+   };
+
+   use phoenix_runtime::discord::{
+      Later,
+      RequestAction,
+   };
+
+   use super::{
+      BufferedPollFn,
+      BufferedResult,
+      INSTALLED,
+      Poll,
+      RawPinnedFuture,
+      RawVec,
+      StreamedPollFn,
+      StreamedResult,
+      finish,
+      with_sent,
+   };
+
+   /// A `dyn Future` vtable, whose methods are Rust ABI like `send`.
+   #[repr(C)]
+   struct Vtable<P> {
+      drop:  unsafe fn(*mut c_void),
+      size:  usize,
+      align: usize,
+      poll:  P,
+   }
+
+   struct Deferred {
+      transport: *const c_void,
+      /// The request, moved out of `send`'s argument.
+      request:   Vec<u64>,
+      later:     Option<Later>,
+      /// `phoenix.messages.onSend`'s body, which the hooks started from.
+      sent:      Option<Vec<u8>>,
+      inner:     Option<RawPinnedFuture>,
+   }
+
+   // Size 0 keeps Discord from freeing the box with its allocator, `drop`
+   // frees it with ours.
+   static BUFFERED: Vtable<BufferedPollFn> = Vtable {
+      drop,
+      size: 0,
+      align: 1,
+      poll: poll_buffered,
+   };
+   static STREAMED: Vtable<StreamedPollFn> = Vtable {
+      drop,
+      size: 0,
+      align: 1,
+      poll: poll_streamed,
+   };
+
+   /// Moves `req` into a future that waits for `later`, or hands `sent`
+   /// back when responses aren't hooked, since a pending result needs their
+   /// layout.
+   ///
+   /// # Safety
+   ///
+   /// `req` is the live request `send` was handed to own.
+   pub unsafe fn wrap(
+      transport: *const c_void,
+      req: *mut c_void,
+      later: Later,
+      sent: Option<Vec<u8>>,
+   ) -> Result<RawPinnedFuture, Option<Vec<u8>>> {
+      let Some(installed) = INSTALLED.get() else {
+         return Err(sent);
+      };
+      let vtable: *const c_void = match installed.poll {
+         Some(Poll::Buffered(_)) => (&raw const BUFFERED).cast(),
+         Some(Poll::Streamed { .. }) => (&raw const STREAMED).cast(),
+         None => {
+            log::warn!("onRequest: responses aren't hooked, so a hook that waits is skipped");
+            return Err(sent);
+         },
+      };
+      let size = installed.request.size;
+      let mut request = vec![0_u64; size.div_ceil(8)];
+      // SAFETY: `req` holds `size` bytes of request, which `send` would have
+      // moved out of; copying them moves the request here.
+      unsafe { ptr::copy_nonoverlapping(req.cast::<u8>(), request.as_mut_ptr().cast(), size) };
+      let deferred = Box::new(Deferred {
+         transport,
+         request,
+         later: Some(later),
+         sent,
+         inner: None,
+      });
+      Ok(RawPinnedFuture {
+         data: Box::into_raw(deferred).cast(),
+         vtable,
+      })
+   }
+
+   /// Discord's own future once the hooks decided, else `None`, and `cx`'s
+   /// waker wakes this when they do.
+   unsafe fn ready(this: *mut c_void, cx: *mut c_void) -> Option<RawPinnedFuture> {
+      // SAFETY: Discord polls the box `wrap` made.
+      let deferred = unsafe { &mut *this.cast::<Deferred>() };
+      if let Some(inner) = deferred.inner {
+         return Some(inner);
+      }
+      // SAFETY: `poll` gets Discord's `&mut Context`. Discord's std declares
+      // `Context` and `Waker` as ours does, so they're laid out alike.
+      let waker = unsafe { &*cx.cast::<Context<'_>>() }.waker();
+      let action = with_sent(deferred.later.as_ref()?.poll(waker)?, deferred.sent.take());
+      deferred.later = None;
+      let req = deferred.request.as_mut_ptr().cast();
+      // SAFETY: `req` is the request `wrap` moved here, sent once.
+      let inner = unsafe { finish(deferred.transport, req, action) };
+      deferred.inner = Some(inner);
+      Some(inner)
+   }
+
+   /// The `poll` in Discord's future's vtable, which may be the detour.
+   const unsafe fn inner_poll<P: Copy>(inner: RawPinnedFuture) -> P {
+      // SAFETY: `inner` is a `SendFuture`, whose vtable has this layout.
+      unsafe { (*inner.vtable.cast::<Vtable<P>>()).poll }
+   }
+
+   const fn pending_buffered() -> BufferedResult {
+      let mut headers = [0; 12];
+      headers[0] = BufferedResult::PENDING_TAG;
+      BufferedResult {
+         headers,
+         body: RawVec {
+            cap: 0,
+            ptr: ptr::null_mut(),
+            len: 0,
+         },
+         status: 0,
+         _pad: [0; 6],
+      }
+   }
+
+   const fn pending_streamed() -> StreamedResult {
+      StreamedResult {
+         tag:       u64::MAX,
+         _response: [0; 46],
+         body_kind: 0,
+         body:      RawPinnedFuture {
+            data:   ptr::null_mut(),
+            vtable: ptr::null(),
+         },
+         _tail:     [0; 7],
+      }
+   }
+
+   unsafe fn poll_buffered(this: *mut c_void, cx: *mut c_void) -> BufferedResult {
+      // SAFETY: forwarded from Discord's poll.
+      unsafe { ready(this, cx) }.map_or_else(pending_buffered, |inner| {
+         // SAFETY: Discord's future is polled with Discord's context.
+         unsafe { inner_poll::<BufferedPollFn>(inner)(inner.data, cx) }
+      })
+   }
+
+   unsafe fn poll_streamed(this: *mut c_void, cx: *mut c_void) -> StreamedResult {
+      // SAFETY: forwarded from Discord's poll.
+      unsafe { ready(this, cx) }.map_or_else(pending_streamed, |inner| {
+         // SAFETY: Discord's future is polled with Discord's context.
+         unsafe { inner_poll::<StreamedPollFn>(inner)(inner.data, cx) }
+      })
+   }
+
+   unsafe fn drop(this: *mut c_void) {
+      // SAFETY: `this` is the box `wrap` leaked, dropped once.
+      let mut deferred = unsafe { Box::from_raw(this.cast::<Deferred>()) };
+      let inner = deferred.inner.take().unwrap_or_else(|| {
+         // Dropped before the hooks decided: the request still goes through
+         // `send`, with no URL, so Discord's own code frees its fields.
+         deferred.later = None;
+         let req = deferred.request.as_mut_ptr().cast();
+         // SAFETY: `req` is the request `wrap` moved here, never sent.
+         unsafe { finish(deferred.transport, req, RequestAction::Drop) }
+      });
+      if inner.data.is_null() {
+         return;
+      }
+      // SAFETY: every `dyn` vtable opens with drop, size and align.
+      let vtable = unsafe { &*inner.vtable.cast::<Vtable<BufferedPollFn>>() };
+      // SAFETY: drops Discord's future in place, once.
+      unsafe { (vtable.drop)(inner.data) };
+      if vtable.size > 0
+         && let Some(dealloc) = INSTALLED.get().and_then(|inst| inst.host_dealloc)
+      {
+         // SAFETY: Discord boxed the future with its own allocator at this
+         // size and alignment.
+         unsafe { dealloc(inner.data.cast(), vtable.size, vtable.align) };
+      }
+   }
 }
 
 unsafe fn buffered_poll_detour(future: *mut c_void, cx: *mut c_void) -> BufferedResult {
@@ -1054,6 +1308,51 @@ unsafe fn replace_host_vec(
 // High-level session capture, hook dispatch & `phoenix.discord.*` transport
 // ---------------------------------------------------------------------------
 
+/// Points a canceled message send or edit at a path Discord answers with 404,
+/// without its body, so Discord marks the message failed. The network error
+/// an empty URL gives makes Discord retry the message for about 45 s instead,
+/// holding every later send and edit behind it.
+fn fail_message(req: &mut HostRequest<'_>) -> bool {
+   // SAFETY: reading live fields of the request.
+   let (Some(url), method) = (unsafe { read_str(req.url) }, unsafe {
+      read_method(req.method)
+   }) else {
+      return false;
+   };
+   let Some(path) = api_path(url).filter(|path| writes_message(&method, path)) else {
+      return false;
+   };
+   let failed = [&url.as_bytes()[..url.len() - path.len()], b"/0"].concat();
+   if failed.len() > req.url.cap || req.url.ptr.is_null() {
+      return false;
+   }
+   // SAFETY: the URL's buffer holds `cap` bytes, and `url` is no longer read.
+   unsafe { ptr::copy_nonoverlapping(failed.as_ptr(), req.url.ptr, failed.len()) };
+   req.url.len = failed.len();
+   if req.body.tag == 1 && !req.body.bytes.vtable.is_null() {
+      let body = &req.body.bytes;
+      // SAFETY: drops the body's `Bytes` via its own vtable, once.
+      unsafe { ((*body.vtable).drop)(body.data.load(Ordering::Relaxed), body.ptr, body.len) };
+      req.body.tag = 0;
+   }
+   true
+}
+
+/// Whether `method path` sends or edits a message, which Discord sends one
+/// after another.
+fn writes_message(method: &str, path: &str) -> bool {
+   if method.eq_ignore_ascii_case("POST") {
+      return send_channel_id(path).is_some();
+   }
+   let clean = path.split(['?', '#']).next().unwrap_or(path);
+   let id = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+   method.eq_ignore_ascii_case("PATCH")
+      && clean
+         .strip_prefix("/channels/")
+         .and_then(|rest| rest.split_once("/messages/"))
+         .is_some_and(|(channel, message)| id(channel) && id(message))
+}
+
 /// Extracts the channel id from a send-message API path such as
 /// `/channels/123456789/messages` (ignoring any query string).
 #[must_use]
@@ -1065,14 +1364,19 @@ pub fn send_channel_id(path: &str) -> Option<&str> {
 }
 
 /// Desktop has no composer hook, so `phoenix.messages.onSend` runs on the
-/// request that posts a message, before the shared request hooks.
-fn observe(method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -> RequestAction {
-   if let Some(action) =
-      api_path(url).and_then(|path| commands::intercept(method, path, body))
-   {
-      return action;
+/// request that posts a message, before the request hooks, and its body comes
+/// back beside their verdict.
+fn observe(
+   method: &str,
+   url: &str,
+   headers: &[(String, String)],
+   body: &[u8],
+) -> (Observed, Option<Vec<u8>>) {
+   let path = api_path(url);
+   if let Some(action) = path.and_then(|path| commands::intercept(method, path, body)) {
+      return (Observed::Now(action), None);
    }
-   let channel = api_path(url)
+   let channel = path
       .filter(|_| method.eq_ignore_ascii_case("POST"))
       .and_then(send_channel_id);
    let sent = channel.map_or(RequestAction::Pass, |channel| {
@@ -1080,15 +1384,22 @@ fn observe(method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -
          crate::js::ui::intercept_send_body(&engine, channel, body)
       })
    });
-   match sent {
-      RequestAction::Pass => observe_request(method, url, headers, body),
-      RequestAction::Drop => RequestAction::Drop,
-      RequestAction::Replace(sent) => {
-         match observe_request(method, url, headers, &sent) {
-            RequestAction::Pass => RequestAction::Replace(sent),
-            hooked => hooked,
-         }
-      },
+   let sent = match sent {
+      RequestAction::Pass => None,
+      RequestAction::Drop => return (Observed::Now(RequestAction::Drop), None),
+      RequestAction::Replace(body) => Some(body),
+   };
+   (
+      observe_request(method, url, headers, sent.as_deref().unwrap_or(body)),
+      sent,
+   )
+}
+
+/// The request hooks' `action` on top of `onSend`'s body.
+fn with_sent(action: RequestAction, sent: Option<Vec<u8>>) -> RequestAction {
+   match action {
+      RequestAction::Pass => sent.map_or(RequestAction::Pass, RequestAction::Replace),
+      action => action,
    }
 }
 
@@ -1206,6 +1517,19 @@ mod tests {
       assert_eq!(send_channel_id("/channels/abc/messages"), None);
       assert_eq!(send_channel_id("/channels/42/typing"), None);
       assert_eq!(send_channel_id("/users/@me"), None);
+   }
+
+   #[test]
+   fn finds_message_sends_and_edits() {
+      assert!(writes_message("POST", "/channels/42/messages"));
+      assert!(writes_message("PATCH", "/channels/42/messages/15?x=1"));
+      assert!(!writes_message(
+         "PATCH",
+         "/channels/42/messages/15/reactions"
+      ));
+      assert!(!writes_message("POST", "/channels/42/messages/15/ack"));
+      assert!(!writes_message("DELETE", "/channels/42/messages/15"));
+      assert!(!writes_message("POST", "/science"));
    }
 
    #[test]

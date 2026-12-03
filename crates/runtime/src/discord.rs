@@ -11,8 +11,10 @@ use std::{
    collections::HashMap,
    sync::{
       Arc,
+      Condvar,
       LazyLock,
       Mutex,
+      MutexGuard,
       PoisonError,
       atomic::{
          AtomicUsize,
@@ -20,6 +22,8 @@ use std::{
       },
       mpsc,
    },
+   task::Waker,
+   thread,
    time::{
       Duration,
       Instant,
@@ -163,6 +167,133 @@ pub enum RequestAction {
    Replace(Vec<u8>),
 }
 
+/// How long a request waits for `onRequest` promises before it is dropped.
+const REQUEST_HOOK_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// What [`observe_request`] makes of a request: the hooks' action, or one
+/// still to come when a hook returned a promise.
+pub enum Observed {
+   Now(RequestAction),
+   Later(Later),
+}
+
+impl Observed {
+   /// The action now, passing the request on when a hook is still waiting,
+   /// for platforms that can't hold a request back.
+   #[must_use]
+   pub fn now_or_pass(self) -> RequestAction {
+      match self {
+         Self::Now(action) => action,
+         Self::Later(_) => RequestAction::Pass,
+      }
+   }
+}
+
+#[derive(Default)]
+struct Slot {
+   action:    Option<RequestAction>,
+   settled:   bool,
+   /// Nothing waits for the action anymore.
+   abandoned: bool,
+   waker:     Option<Waker>,
+}
+
+/// The JS hooks' action on a request, settled once.
+#[derive(Default)]
+pub struct Verdict {
+   slot:    Mutex<Slot>,
+   changed: Condvar,
+}
+
+impl Verdict {
+   fn lock(&self) -> MutexGuard<'_, Slot> {
+      self.slot.lock().unwrap_or_else(PoisonError::into_inner)
+   }
+
+   /// Settles the action, unless it already is.
+   pub fn settle(&self, action: RequestAction) {
+      let mut slot = self.lock();
+      if slot.settled {
+         return;
+      }
+      slot.settled = true;
+      slot.action = Some(action);
+      let waker = slot.waker.take();
+      drop(slot);
+      self.changed.notify_all();
+      if let Some(waker) = waker {
+         waker.wake();
+      }
+   }
+
+   fn now(&self) -> Option<RequestAction> {
+      self.lock().action.take()
+   }
+
+   /// Drops the request if the hooks haven't settled by the deadline.
+   fn expire(&self) {
+      let timed_out = {
+         let (slot, _) = self
+            .changed
+            .wait_timeout_while(self.lock(), REQUEST_HOOK_TIMEOUT, |slot| {
+               !slot.settled && !slot.abandoned
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+         !slot.settled && !slot.abandoned
+      };
+      if timed_out {
+         log::warn!("onRequest: a hook's promise took over 60s, dropping the request");
+      }
+      self.settle(RequestAction::Drop);
+   }
+}
+
+/// A request whose `onRequest` promises are still pending.
+pub struct Later {
+   verdict: Arc<Verdict>,
+   /// The wasm hooks, which run on what the JS hooks leave.
+   wasm:    Vec<u64>,
+   method:  String,
+   path:    String,
+   body:    Vec<u8>,
+}
+
+impl Later {
+   /// The final action once the JS hooks settle, else `None`, and `waker` is
+   /// woken when they do.
+   #[must_use]
+   pub fn poll(&self, waker: &Waker) -> Option<RequestAction> {
+      let js = {
+         let mut slot = self.verdict.lock();
+         if !slot.settled {
+            if !slot
+               .waker
+               .as_ref()
+               .is_some_and(|kept| kept.will_wake(waker))
+            {
+               slot.waker = Some(waker.clone());
+            }
+            return None;
+         }
+         slot.action.take()?
+      };
+      Some(crate::after_js_hooks(
+         js,
+         &self.wasm,
+         &self.method,
+         &self.path,
+         &self.body,
+      ))
+   }
+}
+
+impl Drop for Later {
+   fn drop(&mut self) {
+      self.verdict.lock().abandoned = true;
+      self.verdict.changed.notify_all();
+   }
+}
+
 /// Headers Discord sets per request, or the transport sets itself, which a
 /// plugin's request must not inherit.
 const PER_REQUEST: [&str; 8] = [
@@ -232,7 +363,10 @@ fn record_session(url: &str, headers: &[(String, String)]) {
 /// Whether one of Discord's own API requests has carried a session yet.
 #[must_use]
 pub fn signed_in() -> bool {
-   SESSION.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+   SESSION
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .is_some()
 }
 
 /// Keeps the session of one of Discord's own API requests and runs matching
@@ -244,10 +378,10 @@ pub fn observe_request(
    url: &str,
    headers: &[(String, String)],
    body: &[u8],
-) -> RequestAction {
+) -> Observed {
    record_session(url, headers);
    let Some(path) = api_path(url) else {
-      return RequestAction::Pass;
+      return Observed::Now(RequestAction::Pass);
    };
    // The query can hold search terms, so the trace keeps the path only.
    crate::remote::record(&crate::remote::Trace::Http {
@@ -257,9 +391,37 @@ pub fn observe_request(
    });
    let matched = matching_request_hooks(method, path);
    if matched.is_empty() {
-      return RequestAction::Pass;
+      return Observed::Now(RequestAction::Pass);
    }
-   crate::intercept_request(&matched, method, path, body)
+   let (wasm, js) = matched
+      .into_iter()
+      .partition::<Vec<u64>, _>(|id| *id & crate::wasm::OWNED != 0);
+   let verdict = Arc::new(Verdict::default());
+   if js.is_empty() {
+      verdict.settle(RequestAction::Pass);
+   } else if let Some(engine) = crate::engine() {
+      engine.intercept_request(&js, method, path, body, &verdict);
+   } else {
+      verdict.settle(RequestAction::Pass);
+   }
+   if let Some(js) = verdict.now() {
+      return Observed::Now(crate::after_js_hooks(js, &wasm, method, path, body));
+   }
+   let expiring = Arc::clone(&verdict);
+   if thread::Builder::new()
+      .name("sunbird-request-hook".to_owned())
+      .spawn(move || expiring.expire())
+      .is_err()
+   {
+      return Observed::Now(RequestAction::Drop);
+   }
+   Observed::Later(Later {
+      verdict,
+      wasm,
+      method: method.to_owned(),
+      path: path.to_owned(),
+      body: body.to_vec(),
+   })
 }
 
 /// The `onResponse` hooks waiting for the response to `method url`, if any.
@@ -572,6 +734,25 @@ pub fn authorize(request: &Authorization) -> Result<String, DiscordError> {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn a_held_request_waits_for_its_verdict() {
+      let verdict = Arc::new(Verdict::default());
+      let later = Later {
+         verdict: Arc::clone(&verdict),
+         wasm:    Vec::new(),
+         method:  "POST".to_owned(),
+         path:    "/channels/1/messages".to_owned(),
+         body:    Vec::new(),
+      };
+      assert!(later.poll(Waker::noop()).is_none());
+      verdict.settle(RequestAction::Drop);
+      verdict.settle(RequestAction::Pass);
+      assert!(matches!(
+         later.poll(Waker::noop()),
+         Some(RequestAction::Drop)
+      ));
+   }
 
    #[test]
    fn parses_api_base_and_path() {

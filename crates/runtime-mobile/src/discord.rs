@@ -200,7 +200,7 @@ pub fn intercept_call(frame: &[u8]) -> Action {
    let (method, url) = (method.to_owned(), url.to_owned());
    observe_call(&call, keys, &method, &url);
    let headers = headers(&call.args, keys.headers);
-   match observe_request(&method, &url, &headers, &call.body) {
+   match observe_request(&method, &url, &headers, &call.body).now_or_pass() {
       RequestAction::Pass => Action::Pass,
       RequestAction::Drop => Action::Drop,
       RequestAction::Replace(body) => {

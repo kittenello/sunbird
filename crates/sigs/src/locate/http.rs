@@ -72,6 +72,9 @@ pub struct RequestLayout {
    pub url:    usize,
    /// The `http::Method`.
    pub method: usize,
+   /// The request's size: the end of the furthest field `send` reads,
+   /// rounded up to its 8-byte alignment.
+   pub size:   usize,
 }
 
 /// How `poll` hands back a response.
@@ -256,6 +259,8 @@ struct RequestWalk {
    vregs: [Option<usize>; 32],
    /// Frame slots a request field's value or pointer was stored to.
    frame: HashMap<isize, Held>,
+   /// The end of the furthest request byte read or written.
+   end:   usize,
 }
 
 impl RequestWalk {
@@ -287,10 +292,18 @@ impl RequestWalk {
       self.vregs = [None; 32];
    }
 
+   /// Notes `len` bytes of the request touched at `at`.
+   fn touch(&mut self, at: Option<Held>, len: usize) {
+      if let Some(Held::Field(at)) = at {
+         self.end = self.end.max(at + len);
+      }
+   }
+
    fn vector(&mut self, moved: VectorMove) {
       let at = self
          .reg(moved.base)
          .and_then(|held| held.offset(moved.offset));
+      self.touch(at, moved.len);
       match (moved.load, moved.len, at) {
          (true, 16, Some(Held::Field(at))) => self.vregs[moved.vreg] = Some(at),
          (true, ..) => self.vregs[moved.vreg] = None,
@@ -313,6 +326,21 @@ impl RequestWalk {
       }
       let of = |reg: Reg| before[usize::from(reg)];
       let at = |base: Reg, offset: isize| of(base)?.offset(offset);
+      match step.op {
+         Op::Load {
+            base, offset, size, ..
+         }
+         | Op::Store {
+            base, offset, size, ..
+         } => self.touch(at(base, offset), usize::from(size)),
+         Op::LoadPair {
+            base, offset, size, ..
+         }
+         | Op::StorePair {
+            base, offset, size, ..
+         } => self.touch(at(base, offset), 2 * usize::from(size)),
+         _ => {},
+      }
       match step.op {
          Op::Imm { reg, value } => self.set(reg, Some(Held::Imm(value))),
          Op::Move { dst, src } => self.set(dst, of(src)),
@@ -523,6 +551,7 @@ fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLayout> {
       regs:  [None; 32],
       vregs: [None; 32],
       frame: HashMap::new(),
+      end:   0,
    };
    walk.set(req, Some(Held::Field(0)));
    walk.set(isa.sp(), Some(Held::Frame(0)));
@@ -587,7 +616,18 @@ fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLayout> {
          "body {body:#x}, url {url:#x} and method {method:#x} overlap"
       ));
    }
-   Ok(RequestLayout { body, url, method })
+   let size = walk.end.next_multiple_of(8);
+   if let Some(&(offset, len)) = fields.last()
+      && offset + len > size
+   {
+      return Err(format!("send reads the request only to {size:#x}"));
+   }
+   Ok(RequestLayout {
+      body,
+      url,
+      method,
+      size,
+   })
 }
 
 /// How `poll` returns its response, from the stores through its result slot:
