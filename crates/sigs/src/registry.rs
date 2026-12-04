@@ -68,11 +68,11 @@ pub struct GatewayEntry {
    pub handler: usize,
 }
 
-/// The target's gateway registry, walked from [`SEED`].
+/// The target's gateway registry, walked from `SEED`.
 ///
 /// The walk crosses either a flat `{name_ptr, name_len, handler}` table
 /// (Android) or `libdiscord`'s 40-byte per-domain descriptor table (Desktop),
-/// plus any separate [`DOMAIN_SEED`] slice (`READY_SUPPLEMENTAL`, etc.).
+/// plus any separate `DOMAIN_SEED` slice (`READY_SUPPLEMENTAL`, etc.).
 #[derive(Default)]
 pub struct GatewayRegistry {
    entries: Vec<GatewayEntry>,
@@ -88,8 +88,11 @@ impl GatewayRegistry {
          Err(err) => return Err(err),
       }
 
-      if !entries.iter().any(|entry| entry.name == SPLIT_SEED) {
-         for split in walk_split(image) {
+      // Windows build 2383 dispatches through a second copy of the table that
+      // names events through its own strings, so every copy's slots are swapped.
+      let split_only = !entries.iter().any(|entry| entry.name == SPLIT_SEED);
+      for split in walk_split(image) {
+         if split_only {
             // macOS dispatches MESSAGE_CREATE through the split table, whose
             // handler differs from the domain table's, which never runs.
             entries.retain(|known| {
@@ -97,8 +100,8 @@ impl GatewayRegistry {
                   .iter()
                   .any(|entry| entry.name == known.name && entry.handler != known.handler)
             });
-            merge_entries(&mut entries, split);
          }
+         merge_entries(&mut entries, split);
       }
 
       Ok(Self::from_entries(entries))
@@ -380,9 +383,9 @@ fn walk_flat(image: &Image<'_>, seed: &'static str) -> Result<Vec<GatewayEntry>,
    }
 }
 
-/// Every flat table holding [`SPLIT_SEED`]. macOS keeps two copies of it,
-/// each naming the event through its own copy of the string, and dispatches
-/// `MESSAGE_DELETE` through the second.
+/// Every flat table holding [`SPLIT_SEED`]. macOS and Windows keep two copies,
+/// each naming the event through its own copy of the string, and dispatch
+/// through the second.
 fn walk_split(image: &Image<'_>) -> Vec<Vec<GatewayEntry>> {
    let ptr_size = image.pointer_width;
    let mut slots = image

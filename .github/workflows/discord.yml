@@ -4,12 +4,13 @@ name: discord
 # Discord's certificate, every locator finds its target (`sigscan check`),
 # props.in keeps its indices and the host name table numbers every name the
 # runtime uses. A passing build goes into web/discord.json through a pull
-# request the bot opens and auto-merge lands; phones read that file from main.
+# request the bot opens; phones and the site read that file from main. Someone
+# merges it after trying the build on a phone, since these checks miss
+# behaviour changes (layouts, hooks that resolve but misbehave).
 #
-# The bot is a GitHub App: its client ID is the BOT_CLIENT_ID repository
-# variable and its key the BOT_PRIVATE_KEY secret. It turns on auto-merge
-# itself because the merge queue never picks up an auto-merge that
-# GITHUB_TOKEN turned on.
+# The bot is a GitHub App (its client ID is the BOT_CLIENT_ID repository
+# variable and its key the BOT_PRIVATE_KEY secret) because pull requests that
+# GITHUB_TOKEN opens never run CI.
 on:
   schedule:
     - cron: '41 */6 * * *'
@@ -44,7 +45,7 @@ jobs:
             echo "version=$alpha" >> "$GITHUB_OUTPUT"
           fi
       - if: steps.latest.outputs.version != ''
-        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
       # Users run the release's loader, so its locators and props.in decide.
       # The checkers come from this commit, which the release may predate: the
       # scripts, and the patcher whose host name list is this commit's (a
@@ -78,7 +79,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - id: app
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.BOT_CLIENT_ID }}
           private-key: ${{ secrets.BOT_PRIVATE_KEY }}
@@ -110,6 +111,5 @@ jobs:
           git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/$branch"
           if [ "$(gh pr view "$branch" --json state --jq .state 2>/dev/null)" != OPEN ]; then
             gh pr create --head "$branch" --base main --title "web: offer discord $VERSION" \
-              --body "Discord $VERSION is signed by Discord, passes \`sigscan check\`, keeps the props.in indices and has every host name the runtime uses."
+              --body "Discord $VERSION is signed by Discord, passes \`sigscan check\`, keeps the props.in indices and has every host name the runtime uses. Merge it after patching it on a phone (the site's version list has it once it's on the tracker) and checking that the bundled plugins and settings work, since merging offers it to every phone and makes it the site's default."
           fi
-          gh pr merge --auto "$branch"

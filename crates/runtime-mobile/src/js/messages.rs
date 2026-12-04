@@ -68,6 +68,19 @@ pub fn submit(engine: &Engine, text: &str, context: &UiContext) -> Sent {
             execute.clone(),
          ))
       });
+      let builtin = text
+         .strip_prefix('/')
+         .and_then(|rest| rest.split_whitespace().next())
+         .is_some_and(|name| name.eq_ignore_ascii_case(phoenix_runtime::debug::COMMAND));
+      if invoked.is_none() && builtin {
+         match context.channel_id.clone() {
+            Some(channel) => {
+               std::thread::spawn(move || phoenix_runtime::debug::send(&channel));
+            },
+            None => phoenix_runtime::toast("Open a channel to send the debug report to"),
+         }
+         return Sent::Cancel;
+      }
       if let Some((name, args, plugin, execute)) = invoked {
          let result = match execute
             .call::<_, Value<'_>>((args, argument.clone()))

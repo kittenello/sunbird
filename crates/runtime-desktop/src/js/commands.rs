@@ -151,6 +151,11 @@ pub fn run(ctx: &Ctx<'_>, name: &str, args: &str, channel: &str) -> Outcome {
       .get(&name.to_lowercase())
       .map(|command| (command.plugin.clone(), command.execute.clone()))
    else {
+      if name.eq_ignore_ascii_case(phoenix_runtime::debug::COMMAND) {
+         let channel = channel.to_owned();
+         std::thread::spawn(move || phoenix_runtime::debug::send(&channel));
+         return Outcome::Nothing;
+      }
       return Outcome::Unknown;
    };
    drop(registry);

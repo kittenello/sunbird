@@ -149,6 +149,19 @@ fn setting_controls(index: usize, plugin: &PluginInfo) -> (Vec<Tree>, Vec<Tree>)
                .collect();
             fields.push(section(&setting.title, rows));
          },
+         Control::Multi { options, chosen } => {
+            let rows = (0..)
+               .zip(options)
+               .map(|(option, choice)| {
+                  select_row(
+                     &choice.label,
+                     chosen.contains(&choice.value),
+                     Press::Choose(index, at, option),
+                  )
+               })
+               .collect();
+            fields.push(section(&setting.title, rows));
+         },
       }
    }
    (rows, fields)

@@ -2,9 +2,13 @@
 use std::ptr::NonNull;
 use std::{
    borrow::Cow,
+   collections::HashMap,
    fmt,
    path::Path,
-   sync::LazyLock,
+   sync::{
+      LazyLock,
+      PoisonError,
+   },
 };
 #[cfg(unix)]
 use std::{
@@ -55,7 +59,7 @@ pub(crate) fn absolute_jump(to: usize) -> [u8; ABSOLUTE_JUMP_LEN] {
 }
 
 /// `len` fresh read-write-execute bytes at `at`, or anywhere when `at` is 0.
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(windows)]
 pub(crate) fn alloc_exec(at: usize, len: usize) -> Option<usize> {
    // SAFETY: asks for a fresh mapping at a free address, or fails.
    let page = unsafe {
@@ -70,7 +74,7 @@ pub(crate) fn alloc_exec(at: usize, len: usize) -> Option<usize> {
 }
 
 /// `len` fresh read-write-execute bytes, near `at` when the kernel can.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"))]
 pub(crate) fn alloc_exec(at: usize, len: usize) -> Option<usize> {
    // SAFETY: asks for a fresh anonymous mapping that replaces nothing.
    let page = unsafe {
@@ -94,7 +98,7 @@ const fn free_exec(_: usize, _: usize) {
 
 /// Releases a mapping [`alloc_exec`] made at the wrong place: the kernel takes
 /// the address as a hint and maps elsewhere when it is taken.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"))]
 fn free_exec(addr: usize, len: usize) {
    // SAFETY: unmaps the fresh mapping nothing else uses.
    unsafe { libc::munmap(addr as *mut c_void, len) };
@@ -208,16 +212,15 @@ pub struct Image<'a> {
    /// through this table, so it carries the function starts `.eh_frame_hdr`
    /// holds on other targets.
    pub arm_exidx:       Option<(usize, usize)>,
-   /// PE64 exception directory `(image_base, pdata_addr, pdata_len)` holding
-   /// sorted 12-byte `RUNTIME_FUNCTION` `{begin_rva, end_rva, unwind_rva}`
-   /// entries.
-   pub pdata:           Option<(usize, usize, usize)>,
+   /// PE64 exception directory, the function table on Windows.
+   pub pdata:           Option<Pdata>,
    /// Width of a pointer in this image, 4 for 32-bit and 8 for 64-bit. A file
    /// parsed offline keeps the target's width, not the host's.
    pub pointer_width:   usize,
    /// Mach-O `LC_FUNCTION_STARTS`, the only function table a Mach-O carries
    /// without parsing `__unwind_info`.
    pub function_starts: Option<FunctionStarts>,
+   pub data_hits:       DataHits,
 }
 
 /// The object format an image was loaded from.
@@ -227,6 +230,17 @@ pub enum Format {
    MachO,
    Pe,
 }
+
+/// Most threads one byte search runs on. `memmem` is bound by memory
+/// bandwidth, which stops paying for more threads past about 8 (measured on
+/// an M5 Pro).
+static SEARCH_THREADS: LazyLock<usize> =
+   LazyLock::new(|| std::thread::available_parallelism().map_or(1, |threads| threads.get().min(8)));
+
+/// [`Image::find_data`]'s results by needle. Locators share anchor strings,
+/// so a cold start would otherwise scan the whole image for one several times.
+#[derive(Default)]
+pub struct DataHits(std::sync::Mutex<HashMap<Box<[u8]>, Vec<usize>>>);
 
 /// Where an image's `LC_FUNCTION_STARTS` data sits, decoded on first use, since
 /// dyld reports hundreds of images and only the target is ever searched.
@@ -289,6 +303,10 @@ impl Image<'static> {
    /// The segments borrow mapped memory, which dyld keeps mapped while an image
    /// is loaded.
    #[must_use]
+   #[expect(
+      clippy::too_many_lines,
+      reason = "one walk over each image's load commands"
+   )]
    pub unsafe fn loaded() -> Vec<Self> {
       const MH_MAGIC_64: u32 = 0xFEED_FACF;
       const LC_SEGMENT_64: u32 = 0x19;
@@ -402,6 +420,7 @@ impl Image<'static> {
                pdata: None,
                pointer_width: size_of::<usize>(),
                function_starts,
+               data_hits: DataHits::default(),
             })
          })
          .collect()
@@ -736,6 +755,7 @@ impl Image<'static> {
             pdata: None,
             pointer_width: size_of::<usize>(),
             function_starts: None,
+            data_hits: DataHits::default(),
          };
          for header in headers {
             let addr = bias + header.p_vaddr as usize;
@@ -871,6 +891,8 @@ pub(crate) mod win32 {
          read: *mut usize,
       ) -> i32;
       pub fn GetSystemInfo(info: *mut SystemInfo);
+      #[cfg(target_arch = "aarch64")]
+      pub fn FlushInstructionCache(process: *mut c_void, addr: *const c_void, size: usize) -> i32;
       pub fn VirtualAlloc(addr: *const c_void, size: usize, kind: u32, protect: u32)
       -> *mut c_void;
       pub fn VirtualProtect(
@@ -977,10 +999,11 @@ impl Image<'static> {
          0x020B => {
             // PE32+: Exception directory is data directory index 3 at optional
             // header offset 112 + 3*8.
+            let machine = u16::from_le_bytes(nt[4..6].try_into().ok()?);
             let pdata = opt.get(136..144).and_then(|dir| {
                let rva = usize::try_from(u32::from_le_bytes(dir[0..4].try_into().ok()?)).ok()?;
                let len = usize::try_from(u32::from_le_bytes(dir[4..8].try_into().ok()?)).ok()?;
-               (rva != 0 && len >= 12).then_some((base, base + rva, len))
+               Pdata::new(machine, base, base + rva, len)
             });
             (8, pdata)
          },
@@ -1020,6 +1043,7 @@ impl Image<'static> {
          pdata,
          pointer_width,
          function_starts: None,
+         data_hits: DataHits::default(),
       })
    }
 
@@ -1140,7 +1164,7 @@ impl Image<'static> {
       // SAFETY: aligned words in this module, under the caller's guarantee.
       unsafe { self.swap_words(&writes) }?;
       // SAFETY: the range was just written and stays mapped.
-      #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+      #[cfg(all(any(target_os = "linux", windows), target_arch = "aarch64"))]
       unsafe {
          flush_icache(addr, bytes.len());
       }
@@ -1460,11 +1484,22 @@ unsafe fn flush_icache(addr: usize, len: usize) {
    unsafe { __clear_cache(addr as *mut _, (addr + len) as *mut _) };
 }
 
+/// As the Linux `flush_icache`.
+///
+/// # Safety
+///
+/// `addr..addr + len` is mapped.
+#[cfg(all(windows, target_arch = "aarch64"))]
+unsafe fn flush_icache(addr: usize, len: usize) {
+   // SAFETY: forwarded from the caller.
+   unsafe { win32::FlushInstructionCache(win32::GetCurrentProcess(), addr as *const c_void, len) };
+}
+
 /// `code` in executable memory, bump-allocated out of shared slabs so hooks
-/// and sret thunks don't each burn a fresh page. Linux has no `MAP_JIT`, so
-/// the slab stays writable and executable.
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn jit_copy(code: &[u8]) -> Option<usize> {
+/// and sret thunks don't each burn a fresh page. Linux and Windows have no
+/// `MAP_JIT`, so the slab stays writable and executable.
+#[cfg(all(any(target_os = "linux", windows), target_arch = "aarch64"))]
+pub(crate) fn jit_copy(code: &[u8]) -> Option<usize> {
    use std::sync::{
       Mutex,
       PoisonError,
@@ -1485,22 +1520,28 @@ fn jit_copy(code: &[u8]) -> Option<usize> {
       .is_none_or(|slab| slab.used.saturating_add(aligned) > slab.cap);
    if needs_new {
       let cap = aligned.max(SLAB_SIZE);
-      // SAFETY: asks for a fresh anonymous mapping that replaces nothing.
-      let page = unsafe {
-         libc::mmap(
-            std::ptr::null_mut(),
-            cap,
-            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-            -1,
-            0,
-         )
+      #[cfg(windows)]
+      let page = alloc_exec(0, cap)?;
+      #[cfg(target_os = "linux")]
+      let page = {
+         // SAFETY: asks for a fresh anonymous mapping that replaces nothing.
+         let page = unsafe {
+            libc::mmap(
+               std::ptr::null_mut(),
+               cap,
+               libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+               libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+               -1,
+               0,
+            )
+         };
+         if page == libc::MAP_FAILED {
+            return None;
+         }
+         page as usize
       };
-      if page == libc::MAP_FAILED {
-         return None;
-      }
       *pool = Some(Slab {
-         base: page as usize,
+         base: page,
          used: 0,
          cap,
       });
@@ -1565,11 +1606,33 @@ impl Image<'_> {
       found
    }
 
-   /// Addresses of `needle` in any segment. Linkers often merge `.rodata` into
-   /// the executable segment, so strings are searched everywhere.
+   /// Addresses of `needle` in any segment.
    #[must_use]
    pub fn find_bytes(&self, needle: &[u8]) -> Vec<usize> {
       self.find_in(needle, |_| true)
+   }
+
+   /// Addresses of `needle`, a string or constant kept in data, searched once
+   /// per image. Mach-O skips its code sections, half the image, while ELF
+   /// merges `.rodata` into code. Later calls get the first search's hits even
+   /// after the loader rewrites those bytes.
+   #[must_use]
+   pub fn find_data(&self, needle: &[u8]) -> Vec<usize> {
+      let lock = || {
+         self
+            .data_hits
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+      };
+      if let Some(hits) = lock().get(needle) {
+         return hits.clone();
+      }
+      let hits = self.find_in(needle, |segment| {
+         self.format != Format::MachO || !segment.executable
+      });
+      lock().insert(needle.into(), hits.clone());
+      hits
    }
 
    /// [`Image::find_bytes`], lazily in address order, so a caller can stop at
@@ -1594,60 +1657,97 @@ impl Image<'_> {
    }
 
    fn find_in(&self, needle: &[u8], keep: impl Fn(&Segment<'_>) -> bool) -> Vec<usize> {
-      const PARALLEL_THRESHOLD: usize = 16 << 20;
-      const MAX_WORKER_MATCHES: usize = 256;
-      static PARALLEL: LazyLock<bool> = LazyLock::new(|| {
-         std::thread::available_parallelism().is_ok_and(|threads| threads.get() > 1)
-      });
+      const PIECE: usize = 8 << 20;
+      self.find_in_pieces(needle, keep, PIECE)
+   }
+
+   /// [`Image::find_in`] with the kept segments cut into `piece`-byte pieces
+   /// that up to [`SEARCH_THREADS`] threads, one per `piece` bytes kept, take
+   /// in turn. A piece's own matches are the serial scan's unless a match from
+   /// the piece before runs into it, and then that piece is scanned again from
+   /// the match's end, so the result never depends on thread timing.
+   fn find_in_pieces(
+      &self,
+      needle: &[u8],
+      keep: impl Fn(&Segment<'_>) -> bool,
+      piece: usize,
+   ) -> Vec<usize> {
       let finder = &memmem::Finder::new(needle);
+      let segments = self
+         .segments
+         .iter()
+         .filter(|segment| keep(segment))
+         .collect::<Vec<_>>();
+      if needle.is_empty() {
+         return segments
+            .iter()
+            .flat_map(|segment| finder.find_iter(&segment.bytes).map(|at| segment.addr + at))
+            .collect();
+      }
+      let pieces = segments
+         .iter()
+         .enumerate()
+         .flat_map(|(index, segment)| {
+            let len = segment.bytes.len();
+            (0..len)
+               .step_by(piece.max(1))
+               .map(move |start| (index, start, start.saturating_add(piece).min(len)))
+         })
+         .collect::<Vec<_>>();
+      // Every match starting in `from..end` of the piece's segment.
+      let scan = |&(index, _, end): &(usize, usize, usize), from: usize| -> Vec<usize> {
+         let bytes: &[u8] = &segments[index].bytes;
+         let to = (end + needle.len() - 1).min(bytes.len());
+         bytes.get(from..to).map_or_else(Vec::new, |hay| {
+            finder.find_iter(hay).map(|at| from + at).collect()
+         })
+      };
+      let found = pieces
+         .iter()
+         .map(|_| std::sync::OnceLock::new())
+         .collect::<Vec<std::sync::OnceLock<Vec<usize>>>>();
+      let taken = std::sync::atomic::AtomicUsize::new(0);
+      let work = || {
+         loop {
+            let at = taken.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(piece) = pieces.get(at) else {
+               break;
+            };
+            drop(found[at].set(scan(piece, piece.1)));
+         }
+      };
+      let kept = segments
+         .iter()
+         .map(|segment| segment.bytes.len())
+         .sum::<usize>();
+      std::thread::scope(|scope| {
+         for _ in 1..SEARCH_THREADS.min(kept.div_ceil(piece.max(1))) {
+            // A helper that cannot start leaves its share to this thread.
+            drop(std::thread::Builder::new().spawn_scoped(scope, work));
+         }
+         work();
+      });
+
       let mut out = Vec::new();
-      for segment in self.segments.iter().filter(|segment| keep(segment)) {
-         let bytes = segment.bytes.as_ref();
-         let base = segment.addr;
-         if bytes.len() < PARALLEL_THRESHOLD || needle.is_empty() || !*PARALLEL {
-            out.extend(finder.find_iter(bytes).map(|offset| base + offset));
-            continue;
+      let mut next = 0;
+      for (piece, found) in pieces.iter().zip(&found) {
+         let &(index, start, _) = piece;
+         if start == 0 {
+            next = 0;
          }
-
-         let split = bytes.len() / 2;
-         let first = out.len();
-         let mut found = [0; MAX_WORKER_MATCHES];
-         let count = std::thread::scope(|scope| {
-            let slots = &mut found;
-            let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
-               let mut filled = 0;
-               for offset in finder.find_iter(&bytes[split..]) {
-                  *slots.get_mut(filled)? = offset;
-                  filled += 1;
-               }
-               Some(filled)
-            });
-            out.extend(
-               finder
-                  .find_iter(&bytes[..split + needle.len() - 1])
-                  .map(|offset| base + offset),
-            );
-            worker.ok().and_then(|worker| worker.join().ok()).flatten()
-         });
-
-         // A match crossing the split can shift the right half's non-overlapping
-         // matches. Retry from the last left match's end if needed, or if the
-         // fixed-size worker buffer filled before the scan completed.
-         let next = out[first..]
-            .last()
-            .map_or(split, |last| split.max(last - base + needle.len()));
-         if let Some(right) = count
-            .map(|filled| &found[..filled])
-            .filter(|right| right.first().is_none_or(|&offset| split + offset >= next))
-         {
-            out.extend(right.iter().map(|offset| base + split + offset));
-         } else {
-            out.extend(
-               finder
-                  .find_iter(&bytes[next..])
-                  .map(|offset| base + next + offset),
-            );
+         let rescanned;
+         let hits = match found.get() {
+            Some(hits) if hits.first().is_none_or(|&hit| hit >= next) => hits,
+            // Also a piece whose helper panicked.
+            _ => {
+               rescanned = scan(piece, start.max(next));
+               &rescanned
+            },
+         };
+         if let Some(&last) = hits.last() {
+            next = last + needle.len();
          }
+         out.extend(hits.iter().map(|hit| segments[index].addr + hit));
       }
       out
    }
@@ -1690,15 +1790,8 @@ impl Image<'_> {
       let mut found = Vec::new();
       let starts: Vec<usize> = if let Some(starts) = &self.function_starts {
          starts.starts(self).to_vec()
-      } else if let Some((image_base, base, len)) = self.pdata {
-         let field = |at: usize| self.read_u32(at).map(|value| value as usize);
-         for index in 0..len / 12 {
-            if let (Some(start), Some(end)) =
-               (field(base + index * 12), field(base + index * 12 + 4))
-            {
-               found.push((image_base + start, image_base + end));
-            }
-         }
+      } else if let Some(pdata) = self.pdata {
+         found.extend((0..pdata.count()).filter_map(|index| pdata.bounds(self, index)));
          found.sort_unstable();
          return found;
       } else if let Some((base, len)) = self.arm_exidx {
@@ -1785,10 +1878,8 @@ impl Image<'_> {
          return Some(starts[index]);
       }
 
-      if let Some((image_base, base, len)) = self.pdata {
-         return self
-            .pdata_bounds(image_base, base, len / 12, addr)
-            .map(|(start, _)| start);
+      if let Some(pdata) = self.pdata {
+         return pdata.containing(self, addr).map(|(start, _)| start);
       }
 
       if let Some((base, len)) = self.arm_exidx {
@@ -1826,8 +1917,8 @@ impl Image<'_> {
             .min(section.addr + section.bytes.len());
          return (addr < end).then_some((starts[index], end));
       }
-      if let Some((image_base, base, len)) = self.pdata {
-         return self.pdata_bounds(image_base, base, len / 12, addr);
+      if let Some(pdata) = self.pdata {
+         return pdata.containing(self, addr);
       }
       let (start, fde) = self.eh_frame_entry(addr)?;
       let end = start.checked_add(self.fde_range(fde, start)?)?;
@@ -1924,22 +2015,95 @@ impl Image<'_> {
          }
       }
    }
+}
 
-   /// Binary search over PE64 `.pdata`, whose `count` `RUNTIME_FUNCTION`
-   /// entries are 12 bytes (`begin_rva`, `end_rva`, `unwind_rva`), sorted by
-   /// `begin_rva`.
-   fn pdata_bounds(
-      &self,
-      image_base: usize,
-      base: usize,
-      count: usize,
-      addr: usize,
-   ) -> Option<(usize, usize)> {
-      let rva = addr.checked_sub(image_base)?;
-      let field = |at: usize| self.read_u32(at).map(|value| value as usize);
-      let index = last_at_or_below(count, |index| field(base + index * 12), rva)?;
-      let (start, end) = (field(base + index * 12)?, field(base + index * 12 + 4)?);
-      (rva < end).then_some((image_base + start, image_base + end))
+/// The `RUNTIME_FUNCTION` entries of a PE64 `.pdata`, sorted by start RVA.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pdata {
+   pub image_base: usize,
+   pub addr:       usize,
+   pub len:        usize,
+   kind:           PdataKind,
+}
+
+/// x64 entries are `{begin, end, unwind}`, 12 bytes. ARM64 ones are 8 bytes,
+/// `{begin, unwind}`, and keep the function's length in packed unwind data or
+/// the `.xdata` record `unwind` points at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PdataKind {
+   X64,
+   Arm64,
+}
+
+impl Pdata {
+   const MACHINE_AMD64: u16 = 0x8664;
+   const MACHINE_ARM64: u16 = 0xAA64;
+
+   /// The exception directory of a PE with machine `machine`, or `None` when it
+   /// is empty or the machine has no table this reads.
+   #[must_use]
+   pub const fn new(machine: u16, image_base: usize, addr: usize, len: usize) -> Option<Self> {
+      let kind = match machine {
+         Self::MACHINE_AMD64 => PdataKind::X64,
+         Self::MACHINE_ARM64 => PdataKind::Arm64,
+         _ => return None,
+      };
+      let pdata = Self {
+         image_base,
+         addr,
+         len,
+         kind,
+      };
+      if addr == image_base || pdata.count() == 0 {
+         return None;
+      }
+      Some(pdata)
+   }
+
+   #[must_use]
+   pub const fn count(&self) -> usize {
+      self.len / self.stride()
+   }
+
+   const fn stride(&self) -> usize {
+      match self.kind {
+         PdataKind::X64 => 12,
+         PdataKind::Arm64 => 8,
+      }
+   }
+
+   fn begin(&self, image: &Image<'_>, index: usize) -> Option<usize> {
+      let rva = image.read_u32(self.addr + index * self.stride())?;
+      Some(self.image_base + rva as usize)
+   }
+
+   /// `[start, end)` of entry `index`.
+   #[must_use]
+   pub fn bounds(&self, image: &Image<'_>, index: usize) -> Option<(usize, usize)> {
+      let start = self.begin(image, index)?;
+      let second = image.read_u32(self.addr + index * self.stride() + 4)?;
+      let len = match self.kind {
+         PdataKind::X64 => (second as usize).checked_sub(start - self.image_base)?,
+         // Flag 0 points at `.xdata`, whose first word holds the length in its
+         // low 18 bits. Flags 1 and 2 pack it into bits 2 to 12. Both count
+         // 4-byte instructions.
+         PdataKind::Arm64 => {
+            match second & 3 {
+               0 => (image.read_u32(self.image_base + second as usize)? & 0x3_FFFF) as usize * 4,
+               1 | 2 => ((second >> 2) & 0x7FF) as usize * 4,
+               _ => return None,
+            }
+         },
+      };
+      Some((start, start + len))
+   }
+
+   /// Bounds of the entry holding `addr`, by binary search on the starts.
+   #[must_use]
+   pub fn containing(&self, image: &Image<'_>, addr: usize) -> Option<(usize, usize)> {
+      let index = last_at_or_below(self.count(), |index| self.begin(image, index), addr)?;
+      let (start, end) = self.bounds(image, index)?;
+      (addr < end).then_some((start, end))
    }
 }
 
@@ -2042,8 +2206,96 @@ mod tests {
             pdata:           None,
             pointer_width:   8,
             function_starts: None,
+            data_hits:       DataHits::default(),
          };
          assert_eq!(image.find_in(needle, |_| true), expected);
+      }
+   }
+
+   #[test]
+   fn find_in_pieces_matches_serial_across_every_boundary() {
+      // Two-letter text makes self-overlapping needles match across pieces.
+      let mut state = 0x9E37_79B9_u32;
+      let mut text = |len: usize| {
+         (0..len)
+            .map(|_| {
+               state ^= state << 13;
+               state ^= state >> 17;
+               state ^= state << 5;
+               if state.is_multiple_of(3) { b'b' } else { b'a' }
+            })
+            .collect::<Vec<u8>>()
+      };
+      let segments = [(0x1000, 997), (0x9000, 0), (0xA000, 1500), (0xF000, 3)]
+         .into_iter()
+         .map(|(addr, len)| {
+            Segment {
+               addr,
+               bytes: Cow::Owned(text(len)),
+               executable: false,
+               writable: false,
+            }
+         })
+         .collect();
+      let image = Image {
+         path: String::new(),
+         format: Format::MachO,
+         build_id: None,
+         segments,
+         eh_frame_hdr: None,
+         arm_exidx: None,
+         pdata: None,
+         pointer_width: 8,
+         function_starts: None,
+         data_hits: DataHits::default(),
+      };
+      for needle in [&b"a"[..], b"aa", b"aaa", b"abab", b"aabaa", &[b'a'; 20]] {
+         let expected = image
+            .segments
+            .iter()
+            .flat_map(|segment| {
+               memmem::find_iter(&segment.bytes, needle).map(|at| segment.addr + at)
+            })
+            .collect::<Vec<_>>();
+         for piece in [1, 2, 3, 5, 7, 19, 64, 1000, usize::MAX] {
+            assert_eq!(
+               image.find_in_pieces(needle, |_| true, piece),
+               expected,
+               "{needle:?} in {piece}-byte pieces"
+            );
+         }
+      }
+   }
+
+   #[test]
+   fn find_data_skips_code_on_mach_o() {
+      let segment = |addr: usize, executable: bool| {
+         Segment {
+            addr,
+            bytes: Cow::Owned(b"..anchor..".to_vec()),
+            executable,
+            writable: false,
+         }
+      };
+      for (format, expected) in [
+         (Format::MachO, vec![0x2002]),
+         (Format::Pe, vec![0x1002, 0x2002]),
+         (Format::Elf, vec![0x1002, 0x2002]),
+      ] {
+         let image = Image {
+            path: String::new(),
+            format,
+            build_id: None,
+            segments: vec![segment(0x1000, true), segment(0x2000, false)],
+            eh_frame_hdr: None,
+            arm_exidx: None,
+            pdata: None,
+            pointer_width: 8,
+            function_starts: None,
+            data_hits: DataHits::default(),
+         };
+         assert_eq!(image.find_bytes(b"anchor"), [0x1002, 0x2002]);
+         assert_eq!(image.find_data(b"anchor"), expected);
       }
    }
 
@@ -2081,6 +2333,7 @@ mod tests {
          pdata:           None,
          pointer_width:   8,
          function_starts: None,
+         data_hits:       DataHits::default(),
       };
       assert_eq!(image.function_bounds(0x2010), Some((0x2000, 0x2080)));
       assert_eq!(image.function_bounds(0x2080), None);

@@ -85,7 +85,10 @@ fn submit(field: Field) {
                };
                Chosen::Number(number)
             },
-            Control::Switch(_) | Control::Select { .. } | Control::Button => return,
+            Control::Switch(_)
+            | Control::Select { .. }
+            | Control::Multi { .. }
+            | Control::Button => return,
          };
          phoenix_runtime::set_setting(&plugin.name, &setting.key, value);
       },
@@ -151,21 +154,15 @@ fn press(pressed: Press) {
          }
       },
       Press::Choose(index, at, option) => {
-         let Some(plugin) = plugin(index) else {
-            return;
-         };
-         if let Some(setting) = plugin.settings.get(at)
-            && let Control::Select { options, .. } = &setting.control
-            && let Some(choice) = options.get(option)
+         if let Some(plugin) = plugin(index)
+            && let Some(setting) = plugin.settings.get(at)
+            && let Some(value) = setting.control.pick(option)
          {
-            phoenix_runtime::set_setting(
-               &plugin.name,
-               &setting.key,
-               Chosen::Text(choice.value.clone()),
-            );
+            phoenix_runtime::set_setting(&plugin.name, &setting.key, value);
          }
       },
       Press::Listed(index) => listed(index),
+      Press::CheckUpdates => check_updates(),
       Press::ApplyUpdate => {
          phoenix_runtime::update::apply();
       },
@@ -192,6 +189,13 @@ fn press(pressed: Press) {
       | Press::Measure
       | Press::Back => {},
    }
+}
+
+/// Sunbird's and its plugins' updates, and on Android Discord's.
+fn check_updates() {
+   phoenix_runtime::update::check_now();
+   #[cfg(target_os = "android")]
+   std::thread::spawn(crate::discord_update::check);
 }
 
 /// Flips a listed plugin's switch. An absent plugin installs, an installed one

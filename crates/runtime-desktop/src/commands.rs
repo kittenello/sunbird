@@ -49,18 +49,23 @@ pub fn sync(entries: Vec<Entry>) {
    *ENTRIES.lock().unwrap_or_else(PoisonError::into_inner) = entries;
 }
 
-pub fn any() -> bool {
-   !ENTRIES
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .is_empty()
-}
-
+/// The plugins' commands, and `/debug` unless a plugin took its name.
 pub fn entries() -> Vec<Entry> {
-   ENTRIES
+   let mut entries = ENTRIES
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
-      .clone()
+      .clone();
+   if !entries
+      .iter()
+      .any(|entry| entry.name == phoenix_runtime::debug::COMMAND)
+   {
+      entries.push(Entry {
+         name:        phoenix_runtime::debug::COMMAND.to_owned(),
+         description: phoenix_runtime::debug::DESCRIPTION.to_owned(),
+         plugin:      "Sunbird".to_owned(),
+      });
+   }
+   entries
 }
 
 /// The index response to `method url`, when the plugin commands belong in it.
@@ -71,7 +76,7 @@ pub fn watch(method: &str, url: &str) -> Option<InFlight> {
          .split('?')
          .next()
          .is_some_and(|path| path.ends_with("/application-command-index"));
-   if !index || !any() {
+   if !index {
       return None;
    }
    watch_rewritten(method, url, add_entries)
@@ -135,7 +140,7 @@ fn add_entries(body: Vec<u8>) -> Vec<u8> {
       icon:        None,
       flags:       "0",
    };
-   let entries = ENTRIES.lock().unwrap_or_else(PoisonError::into_inner);
+   let entries = entries();
    let commands = entries.iter().enumerate().map(|(at, entry)| {
       Command {
          id:                         (at + 2).to_string(),
@@ -163,7 +168,6 @@ fn add_entries(body: Vec<u8>) -> Vec<u8> {
    let added = commands
       .map(|command| serde_json::value::to_raw_value(&command))
       .collect::<Result<Vec<_>, _>>();
-   drop(entries);
    let (Ok(app), Ok(mut added)) = (serde_json::value::to_raw_value(&app), added) else {
       return body;
    };

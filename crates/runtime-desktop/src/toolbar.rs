@@ -28,7 +28,7 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_sigs::{
-   desktop::layout,
+   layout,
    locate::channel,
 };
 
@@ -289,7 +289,9 @@ fn worker() -> &'static mpsc::Sender<u64> {
          .name("sunbird-header".to_owned())
          .spawn(move || {
             while let Ok(id) = rx.recv() {
-               if let Some(engine) = phoenix_runtime::engine() {
+               if id & phoenix_runtime::wasm::OWNED != 0 {
+                  phoenix_runtime::wasm_button_pressed(id);
+               } else if let Some(engine) = phoenix_runtime::engine() {
                   crate::js::ui::press_header_button(&engine, id);
                }
             }

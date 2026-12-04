@@ -1,8 +1,14 @@
 //! Messages shown only on this device, fed to Phoenix's own message handlers.
 
-use std::time::{
-   SystemTime,
-   UNIX_EPOCH,
+use std::{
+   sync::atomic::{
+      AtomicU64,
+      Ordering,
+   },
+   time::{
+      SystemTime,
+      UNIX_EPOCH,
+   },
 };
 
 use serde::Serialize;
@@ -12,6 +18,9 @@ use crate::gateway;
 
 const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 const EPHEMERAL: u32 = 1 << 6;
+/// Fills the snowflake's low 22 bits, so messages added in one millisecond
+/// get distinct ids.
+static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Serialize)]
 struct Author<'a> {
@@ -71,7 +80,8 @@ pub fn add(channel_id: &str, content: &str, options: &Options<'_>) -> Option<Str
       .duration_since(UNIX_EPOCH)
       .unwrap_or_default();
    let millis = u64::try_from(now.as_millis()).unwrap_or(u64::MAX);
-   let id = (millis.saturating_sub(DISCORD_EPOCH_MS) << 22).to_string();
+   let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed) & 0x3F_FFFF;
+   let id = (millis.saturating_sub(DISCORD_EPOCH_MS) << 22 | sequence).to_string();
    let timestamp = iso8601(now.as_secs(), now.subsec_millis());
    let message = LocalMessage {
       id: &id,

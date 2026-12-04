@@ -8,6 +8,7 @@ mod bridge;
 mod debug;
 mod discord;
 #[cfg(target_os = "android")] mod discord_update;
+#[cfg(target_os = "android")] mod favorite_media;
 #[cfg(target_os = "android")] mod fetch;
 #[cfg(target_os = "android")] mod fonts;
 #[cfg(target_os = "ios")] mod foundation;
@@ -46,11 +47,22 @@ use phoenix_runtime::update::{
    Update,
 };
 use phoenix_runtime::{
+   ButtonSpec,
+   ChoiceSpec,
    Error,
+   Here,
+   Holding,
+   MountSlot,
    Notice,
+   PageSpec,
    Platform,
    Plugin,
    Started,
+   Tweak,
+   UiRefusal,
+   WasmAction,
+   WasmDecorator,
+   WasmTab,
    discord::{
       Authorization,
       DiscordError,
@@ -87,8 +99,8 @@ use crate::patches::banners::{
 
 struct Mobile;
 
-/// The index the emoji and staff locators share, built by whichever runs first
-/// and freed once both have, since it holds tens of MB.
+/// The index the emoji, staff and viewer star locators share, built by
+/// whichever runs first and freed once all have, since it holds tens of MB.
 #[cfg(target_os = "android")]
 static INDEX: Mutex<(Option<Arc<Index<'static>>>, usize)> = Mutex::new((None, 0));
 
@@ -98,7 +110,7 @@ fn with_index<T>(
    image: &'static Image<'static>,
    locate: impl FnOnce(&Index<'static>) -> phoenix_sigs::Found<T>,
 ) -> phoenix_sigs::Found<T> {
-   const USERS: usize = 2;
+   const USERS: usize = 3;
    let index = {
       let mut shared = INDEX.lock().unwrap_or_else(PoisonError::into_inner);
       Arc::clone(
@@ -227,6 +239,12 @@ impl Platform for Mobile {
       });
       settings::start();
       patches::start();
+      patches::commands::add_command(patches::commands::Command {
+         name:        phoenix_runtime::debug::COMMAND.to_owned(),
+         description: phoenix_runtime::debug::DESCRIPTION.to_owned(),
+         icon:        None,
+         plugin:      "Sunbird".to_owned(),
+      });
       bridge::install(Box::new(socket::Socket));
    }
 
@@ -245,9 +263,121 @@ impl Platform for Mobile {
       let _ = picker::toast(message);
    }
 
+   fn banner(
+      &self,
+      _plugin: &str,
+      title: &str,
+      body: Option<&str>,
+      sticky: bool,
+      _picture: Option<phoenix_runtime::BannerPicture<'_>>,
+   ) {
+      patches::banners::show_banner(
+         title.to_owned(),
+         body.map(str::to_owned),
+         None,
+         None,
+         if sticky { 0 } else { 5000 },
+         patches::banners::BannerAction::None,
+      );
+   }
+
+   fn here(&self) -> Here {
+      patches::here()
+   }
+
+   fn take(&self, plugin: &str, tweak: Tweak) -> Result<Holding, UiRefusal> {
+      match tweak {
+         Tweak::NoHaptics => Ok(Holding::Tweak(bridge::disable_haptics(plugin.to_owned()))),
+         #[cfg(target_os = "android")]
+         Tweak::FavoriteMedia => favorite_media::take().map(Holding::Tweak),
+         #[cfg(not(target_os = "android"))]
+         Tweak::FavoriteMedia => Err(UiRefusal::NotOnThisPlatform),
+         Tweak::HideFriendRequestCount
+         | Tweak::HideMessageRequestCount
+         | Tweak::KeepDmCalls
+         | Tweak::NoAfkMove
+         | Tweak::SaveAvatars
+         | Tweak::CollapseChannels
+         | Tweak::ExpandProfileRoles
+         | Tweak::StayAfterForward
+         | Tweak::QuickReactions(_)
+         | Tweak::SpotifyKeepPlayingInVoice
+         | Tweak::SpotifyKeepActivityWhenIdle
+         | Tweak::UnlockStreamQuality
+         | Tweak::WheelLineHeight => Err(UiRefusal::NotOnThisPlatform),
+      }
+   }
+
+   fn hide(&self, plugin: &str, id: &str) -> Result<Holding, UiRefusal> {
+      Ok(Holding::Hidden(patches::hidden::hide(plugin.to_owned(), id.to_owned())))
+   }
+
+   fn let_go(&self, holding: Holding) {
+      match holding {
+         #[cfg(target_os = "android")]
+         Holding::Tweak(id) if favorite_media::release(id) => {},
+         Holding::Tweak(id) => bridge::enable_haptics(id),
+         Holding::Hidden(id) => patches::hidden::unhide(id),
+      }
+   }
+
+   fn pickers(&self, picker: phoenix_runtime::Picker, on: bool) {
+      patches::set_wasm_picker(picker, on);
+   }
+
+   fn double_taps(&self, on: bool) -> Result<(), UiRefusal> {
+      patches::double_tap::set(on);
+      Ok(())
+   }
+
+   #[cfg(target_os = "android")]
+   fn import_font(&self, plugin: &str) -> Result<bool, phoenix_runtime::LookError> {
+      fonts::import(plugin).map_err(phoenix_runtime::LookError::Failed)
+   }
+
+   #[cfg(target_os = "android")]
+   fn set_face(
+      &self,
+      plugin: &str,
+      face: phoenix_runtime::Face,
+   ) -> Result<(), phoenix_runtime::LookError> {
+      let face = match face {
+         phoenix_runtime::Face::Discord => return Ok(()),
+         phoenix_runtime::Face::System => fonts::Face::System,
+         phoenix_runtime::Face::Imported => fonts::Face::Imported,
+      };
+      fonts::apply(plugin, face).map_err(phoenix_runtime::LookError::Failed)
+   }
+
+   #[cfg(target_os = "android")]
+   fn restart(&self) -> Result<(), phoenix_runtime::LookError> {
+      install::restart().map_err(phoenix_runtime::LookError::Failed)
+   }
+
+   fn copy(&self, text: &str) -> Result<(), UiRefusal> {
+      picker::copy(text).map_err(|err| {
+         log::warn!("copy: {err}");
+         UiRefusal::Failed
+      })
+   }
+
+   fn open_url(&self, url: &str) -> Result<(), UiRefusal> {
+      picker::open(url).map_err(|err| {
+         log::warn!("open {url}: {err}");
+         UiRefusal::Failed
+      })
+   }
+
    fn notify(&self, notice: Notice<'_>) {
       match notice {
          Notice::UpdateAvailable(update) => {
+            // The IPA is signed, so iOS takes a new loader only from a
+            // reinstall, and applying one in-app can only say so.
+            let action = if cfg!(target_os = "ios") && update.loader.is_some() {
+               BannerAction::OpenSite
+            } else {
+               BannerAction::ApplyUpdate
+            };
             let body = update.loader.as_ref().map_or_else(
                || {
                   format!(
@@ -269,7 +399,7 @@ impl Platform for Mobile {
                Some("res://ic_mana_puzzle_piece_retry".to_owned()),
                Some(ACCENT),
                8000,
-               BannerAction::ApplyUpdate,
+               action,
             );
          },
          Notice::PluginsUpdated(names) => {
@@ -306,5 +436,119 @@ impl Platform for Mobile {
 
    fn routes(&self) -> &'static str {
       debug::ROUTES
+   }
+
+   fn about(&self) -> Vec<(&'static str, String)> {
+      #[cfg(target_os = "android")]
+      {
+         let property = |name| discord_update::property(name).unwrap_or_default();
+         vec![
+            (
+               "System",
+               format!(
+                  "Android {} (SDK {}, {})",
+                  property(c"ro.build.version.release"),
+                  property(c"ro.build.version.sdk"),
+                  property(c"ro.product.cpu.abi"),
+               ),
+            ),
+            (
+               "Device",
+               format!(
+                  "{} {}",
+                  property(c"ro.product.manufacturer"),
+                  property(c"ro.product.model")
+               ),
+            ),
+            (
+               "Discord",
+               discord_update::running().unwrap_or_else(|| "unknown".to_owned()),
+            ),
+         ]
+      }
+      #[cfg(not(target_os = "android"))]
+      vec![("System", format!("iOS ({})", std::env::consts::ARCH))]
+   }
+
+   fn mount_button(
+      &self,
+      plugin: &str,
+      slot: MountSlot,
+      id: u64,
+      button: &ButtonSpec,
+   ) -> Result<(), UiRefusal> {
+      patches::wasm::mount_button(plugin, slot, id, button)
+   }
+
+   fn update_button(&self, id: u64, button: &ButtonSpec) {
+      patches::wasm::update_mounted(id, button);
+   }
+
+   fn unmount(&self, id: u64) {
+      patches::wasm::unmount(id);
+   }
+
+   fn open_page(&self, id: u64, page: &PageSpec) -> Result<(), UiRefusal> {
+      patches::tree::open(id, page);
+      Ok(())
+   }
+
+   fn update_page(&self, id: u64, page: &PageSpec) {
+      patches::tree::update(id, page);
+   }
+
+   fn close_page(&self, id: u64) {
+      patches::tree::close(id);
+   }
+
+   fn choose(
+      &self,
+      title: Option<&str>,
+      message: Option<&str>,
+      options: &[ChoiceSpec],
+   ) -> Result<Option<u32>, UiRefusal> {
+      patches::wasm::choose(title, message, options)
+   }
+
+   fn action_added(&self, action: &WasmAction) {
+      patches::wasm::action_added(action);
+   }
+
+   fn action_removed(&self, action: &WasmAction) {
+      patches::wasm::action_removed(action);
+   }
+
+   fn decorator_added(&self, decorator: &WasmDecorator) {
+      patches::wasm::decorator_added(decorator);
+   }
+
+   fn decorator_removed(&self, decorator: &WasmDecorator) {
+      patches::wasm::decorator_removed(decorator);
+   }
+
+   fn tab_added(&self, tab: &WasmTab) -> Result<(), UiRefusal> {
+      patches::wasm::tab_added(tab);
+      Ok(())
+   }
+
+   fn tab_removed(&self, tab: &WasmTab) {
+      patches::wasm::tab_removed(tab);
+   }
+
+   fn show_tab(
+      &self,
+      tab: &WasmTab,
+      user: u64,
+      id: u64,
+      page: &PageSpec,
+   ) -> Result<(), UiRefusal> {
+      let contribution =
+         patches::wasm::tab_contribution(tab.id).ok_or(UiRefusal::NotOnThisPlatform)?;
+      patches::tree::show_tab(contribution, user, id, page);
+      Ok(())
+   }
+
+   fn redecorate(&self, decorator: &WasmDecorator, id: Option<u64>) {
+      patches::wasm::redecorate(decorator, id);
    }
 }

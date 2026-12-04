@@ -7,7 +7,10 @@ use phoenix_hook::{
       self,
       Insn,
    },
-   image::Image,
+   image::{
+      Format,
+      Image,
+   },
 };
 
 /// The instruction set of an image's code.
@@ -73,6 +76,22 @@ impl Isa {
    #[must_use]
    pub const fn slot_arg(self, index: usize) -> Option<Reg> {
       if matches!(self, Self::Aarch64) { self.arg(index) } else { self.arg(index + 1) }
+   }
+
+   /// The register that reads as zero where an instruction takes a value:
+   /// `xzr` on arm64, whose number is `sp`'s as a base.
+   #[must_use]
+   pub const fn zero(self) -> Option<Reg> {
+      if matches!(self, Self::Aarch64) { Some(31) } else { None }
+   }
+
+   /// Whether a store of `value` stores zero.
+   #[must_use]
+   pub fn is_zero(self, value: Value) -> bool {
+      match value {
+         Value::Imm(imm) => imm == 0,
+         Value::Reg(reg) => self.zero() == Some(reg),
+      }
    }
 
    /// The stack pointer.
@@ -149,6 +168,16 @@ pub enum Op {
       offset: isize,
       size:   u8,
    },
+   /// `reg = [base + index * scale + offset]`, `size` bytes, where the field
+   /// offset or array index sits in a register.
+   LoadIndexed {
+      reg:    Reg,
+      base:   Reg,
+      index:  Reg,
+      scale:  u8,
+      offset: isize,
+      size:   u8,
+   },
    /// `[base + offset] = value`, `size` bytes.
    Store {
       value:  Value,
@@ -198,6 +227,13 @@ pub enum Op {
       size:   u8,
       value:  u64,
    },
+   /// `test [base + offset], imm`, `size` bytes, a bit or bool tested in place.
+   TestMem {
+      base:   Reg,
+      offset: isize,
+      size:   u8,
+      value:  u64,
+   },
    /// An atomic access of `[base + offset]`: a `lock` prefix, an exclusive or
    /// acquire load or store, or a CAS.
    Atomic {
@@ -228,6 +264,25 @@ impl Op {
          } => Some((reg, offset, size)),
          _ => None,
       }
+   }
+
+   /// This op with accesses through `from` made through `to` instead, `by`
+   /// bytes further on.
+   #[cfg(desktop_locators)]
+   const fn rebased(mut self, from: Reg, to: Reg, by: isize) -> Self {
+      if let Self::Offset { base, offset, .. }
+      | Self::Load { base, offset, .. }
+      | Self::LoadIndexed { base, offset, .. }
+      | Self::Store { base, offset, .. }
+      | Self::CmpMem { base, offset, .. }
+      | Self::TestMem { base, offset, .. }
+      | Self::Atomic { base, offset } = &mut self
+         && *base == from
+      {
+         *base = to;
+         *offset += by;
+      }
+      self
    }
 }
 
@@ -270,17 +325,57 @@ pub fn decode(image: &Image<'_>, isa: Isa, start: usize, end: usize) -> Vec<Step
 
 /// Decodes at most `limit` instructions of `[start, end)`.
 pub fn decode_head(image: &Image<'_>, isa: Isa, start: usize, end: usize, limit: usize) -> Vec<Step> {
-   let Some(code) = image.read(start, end.saturating_sub(start)) else {
-      return Vec::new();
-   };
-   let mut steps = match isa {
-      #[cfg(desktop_locators)]
-      Isa::X86_64 { .. } => return x86(image, code, start, limit),
-      Isa::Aarch64 => aarch64(&code[..code.len().min(limit.saturating_mul(4))], start),
-      Isa::Thumb2 => crate::index::thumb::decode(image, code, start),
-   };
-   steps.truncate(limit);
+   let mut steps = Vec::new();
+   decode_into(image, isa, start, end, limit, true, &mut steps);
    steps
+}
+
+/// [`decode_head`] into `steps`, replacing what it held. x86 steps skip the
+/// register writes, most of a decode's cost, unless `registers` is set.
+///
+/// Passes over every function reuse one buffer per thread, since Discord runs
+/// with one malloc magazine and an allocation per function serializes cores.
+#[cfg_attr(
+   not(desktop_locators),
+   expect(unused_variables, reason = "only the x86 decoder can skip register writes")
+)]
+pub(crate) fn decode_into(
+   image: &Image<'_>,
+   isa: Isa,
+   start: usize,
+   end: usize,
+   limit: usize,
+   registers: bool,
+   steps: &mut Vec<Step>,
+) {
+   steps.clear();
+   let Some(code) = image.read(start, end.saturating_sub(start)) else {
+      return;
+   };
+   match isa {
+      #[cfg(desktop_locators)]
+      Isa::X86_64 { .. } => x86(image, code, start, limit, registers, steps),
+      Isa::Aarch64 => {
+         aarch64(
+            &code[..code.len().min(limit.saturating_mul(4))],
+            start,
+            steps,
+         );
+         // PE calls reach many callees through a linker thunk, so steps name
+         // the thunk's target.
+         if image.format == Format::Pe {
+            for step in steps.iter_mut() {
+               if let Op::Call(target) | Op::Jump(target) = &mut step.op
+                  && let Some(behind) = arm64::thunk_target(image, *target)
+               {
+                  *target = behind;
+               }
+            }
+         }
+      },
+      Isa::Thumb2 => crate::index::thumb::decode(image, code, start, steps),
+   }
+   steps.truncate(limit);
 }
 
 #[cfg(desktop_locators)]
@@ -291,13 +386,21 @@ pub fn decode_head(image: &Image<'_>, isa: Isa, start: usize, end: usize, limit:
    clippy::cast_sign_loss,
    reason = "one arm per instruction form, each value bounded by the encoding before the cast"
 )]
-fn x86(image: &Image<'_>, code: &[u8], ip: usize, limit: usize) -> Vec<Step> {
+fn x86(
+   image: &Image<'_>,
+   code: &[u8],
+   ip: usize,
+   limit: usize,
+   registers: bool,
+   steps: &mut Vec<Step>,
+) {
    use iced_x86::{
       Decoder,
       DecoderOptions,
       FlowControl,
       Instruction,
       InstructionInfoFactory,
+      InstructionInfoOptions,
       Mnemonic,
       OpAccess,
       OpKind,
@@ -305,6 +408,7 @@ fn x86(image: &Image<'_>, code: &[u8], ip: usize, limit: usize) -> Vec<Step> {
    };
 
    const SP: Reg = 4;
+   const RBP: Reg = 5;
 
    let gpr = |register: Register| -> Option<Reg> {
       let full = register.full_register();
@@ -314,10 +418,19 @@ fn x86(image: &Image<'_>, code: &[u8], ip: usize, limit: usize) -> Vec<Step> {
    let mut decoder = Decoder::with_ip(64, code, ip as u64, DecoderOptions::NONE);
    let mut instruction = Instruction::default();
    let mut info = InstructionInfoFactory::new();
-   let mut steps = Vec::new();
+   // x86 instructions average about four bytes.
+   steps.reserve(limit.min(code.len() / 4 + 1));
    // The immediate the previous instruction pushed: `push 1; pop rsi` is how
    // ELF builds load small constants.
    let mut pushed = None;
+   // The frame size a Win64 prologue over a page loads for `__chkstk`, `mov
+   // eax, size; call __chkstk; sub rsp, rax`.
+   let mut probe = None;
+   // macOS keeps `push rbp; mov rbp, rsp` frames and addresses locals off
+   // `rbp`, which Linux and Windows address off `rsp`. While the frame holds,
+   // `(rbp - rsp, rbp - rsp once the prologue ends)` turns each `rbp` access
+   // into the `rsp` one the other builds lower to.
+   let mut frame = None::<(isize, Option<isize>)>;
    while steps.len() < limit && decoder.can_decode() {
       decoder.decode_out(&mut instruction);
       if instruction.is_invalid() {
@@ -397,12 +510,26 @@ fn x86(image: &Image<'_>, code: &[u8], ip: usize, limit: usize) -> Vec<Step> {
                         }
                      },
                      (Some(reg), None, Some(base)) => {
-                        Op::Load {
-                           reg,
-                           base,
-                           offset,
-                           size: size(mem_size),
-                        }
+                        gpr(instruction.memory_index()).map_or_else(
+                           || {
+                              Op::Load {
+                                 reg,
+                                 base,
+                                 offset,
+                                 size: size(mem_size),
+                              }
+                           },
+                           |index| {
+                              Op::LoadIndexed {
+                                 reg,
+                                 base,
+                                 index,
+                                 scale: instruction.memory_index_scale() as u8,
+                                 offset,
+                                 size: size(mem_size),
+                              }
+                           },
+                        )
                      },
                      _ => Op::Other,
                   }
@@ -458,7 +585,7 @@ fn x86(image: &Image<'_>, code: &[u8], ip: usize, limit: usize) -> Vec<Step> {
                }
             })
          },
-         (_, Mnemonic::Cmp)
+         (_, Mnemonic::Cmp | Mnemonic::Test)
             if instruction.op0_kind() == OpKind::Memory
                && rip_target.is_none()
                && instruction.memory_index() == Register::None =>
@@ -473,12 +600,17 @@ fn x86(image: &Image<'_>, code: &[u8], ip: usize, limit: usize) -> Vec<Step> {
                   | OpKind::Immediate32to64
                   | OpKind::Immediate16,
                ) => {
-                  Op::CmpMem {
+                  let op = if instruction.mnemonic() == Mnemonic::Cmp {
+                     |base, offset, size, value| Op::CmpMem { base, offset, size, value }
+                  } else {
+                     |base, offset, size, value| Op::TestMem { base, offset, size, value }
+                  };
+                  op(
                      base,
-                     offset: instruction.memory_displacement64().cast_signed() as isize,
-                     size: size(mem_size),
-                     value: instruction.immediate(1),
-                  }
+                     instruction.memory_displacement64().cast_signed() as isize,
+                     size(mem_size),
+                     instruction.immediate(1),
+                  )
                },
                _ => Op::Other,
             }
@@ -524,22 +656,26 @@ fn x86(image: &Image<'_>, code: &[u8], ip: usize, limit: usize) -> Vec<Step> {
             })
          },
       };
-      let writes = info
-         .info(&instruction)
-         .used_registers()
-         .iter()
-         .filter(|used| {
-            matches!(
-               used.access(),
-               OpAccess::Write
-                  | OpAccess::CondWrite
-                  | OpAccess::ReadWrite
-                  | OpAccess::ReadCondWrite
-            )
-         })
-         .filter_map(|used| gpr(used.register()))
-         .filter(|&reg| reg != SP)
-         .fold(0, |writes, reg| writes | 1 << reg);
+      let writes = if registers {
+         info
+            .info_options(&instruction, InstructionInfoOptions::NO_MEMORY_USAGE)
+            .used_registers()
+            .iter()
+            .filter(|used| {
+               matches!(
+                  used.access(),
+                  OpAccess::Write
+                     | OpAccess::CondWrite
+                     | OpAccess::ReadWrite
+                     | OpAccess::ReadCondWrite
+               )
+            })
+            .filter_map(|used| gpr(used.register()))
+            .filter(|&reg| reg != SP)
+            .fold(0, |writes, reg| writes | 1 << reg)
+      } else {
+         0
+      };
       let moves_sp = instruction.op_count() == 2
          && instruction.op0_register() == Register::RSP
          && !matches!(instruction.op1_kind(), OpKind::Register | OpKind::Memory);
@@ -550,14 +686,69 @@ fn x86(image: &Image<'_>, code: &[u8], ip: usize, limit: usize) -> Vec<Step> {
             Some((SP, -(instruction.immediate(1).cast_signed() as isize)))
          },
          Mnemonic::Add if moves_sp => Some((SP, instruction.immediate(1).cast_signed() as isize)),
+         Mnemonic::Sub
+            if instruction.op0_register() == Register::RSP
+               && instruction.op1_register() == Register::RAX =>
+         {
+            probe.map(|size: isize| (SP, -size))
+         },
          _ => None,
       };
+      if instruction.op0_kind() == OpKind::Register
+         && matches!(instruction.op0_register(), Register::EAX | Register::RAX)
+      {
+         probe = match op {
+            Op::Imm { value, .. } if instruction.mnemonic() == Mnemonic::Mov => {
+               Some(value.cast_signed() as isize)
+            },
+            _ => None,
+         };
+      }
       pushed = (instruction.mnemonic() == Mnemonic::Push
          && matches!(
             instruction.op0_kind(),
             OpKind::Immediate8to64 | OpKind::Immediate32to64
          ))
       .then(|| instruction.immediate(0));
+      let opens = op == (Op::Move { dst: RBP, src: SP })
+         && steps.len() == 1
+         && image.read(steps[0].at, 1) == Some(&[0x55][..]);
+      let lowered = op;
+      let op = frame.map_or(op, |(depth, _)| op.rebased(RBP, SP, depth));
+      frame = match (opens, frame) {
+         (true, _) => Some((0, None)),
+         (false, None) => None,
+         (false, Some((depth, body))) => {
+            // A frame over a page probes it between two `sub rsp`s.
+            let body = match (instruction.mnemonic(), writeback) {
+               (Mnemonic::Sub, Some((SP, by))) => Some(depth - by),
+               (Mnemonic::Push, _) => body,
+               _ => body.or(Some(depth)),
+            };
+            let depth = match (writeback, lowered) {
+               (Some((SP, by)), _) => Some(depth - by),
+               (
+                  _,
+                  Op::Offset {
+                     reg: SP,
+                     base: RBP,
+                     offset,
+                  },
+               ) => Some(-offset),
+               (_, Op::Move { dst: SP, src: RBP }) => Some(0),
+               _ if instruction.op0_kind() == OpKind::Register
+                  && instruction.op0_register() == Register::RSP =>
+               {
+                  None
+               },
+               _ => Some(depth),
+            };
+            match (op, depth) {
+               (Op::Ret | Op::Jump(_), Some(depth)) => Some((body.unwrap_or(depth), body)),
+               (_, depth) => depth.map(|depth| (depth, body)),
+            }
+         },
+      };
       steps.push(Step {
          at,
          len: instruction.len() as u8,
@@ -567,7 +758,6 @@ fn x86(image: &Image<'_>, code: &[u8], ip: usize, limit: usize) -> Vec<Step> {
          native: Native::X86(instruction.mnemonic()),
       });
    }
-   steps
 }
 
 #[allow(
@@ -577,10 +767,13 @@ fn x86(image: &Image<'_>, code: &[u8], ip: usize, limit: usize) -> Vec<Step> {
    clippy::cast_sign_loss,
    reason = "one arm per instruction form, each value bounded by the encoding before the cast"
 )]
-fn aarch64(code: &[u8], pc: usize) -> Vec<Step> {
+fn aarch64(code: &[u8], pc: usize, steps: &mut Vec<Step>) {
    // The last `adrp` each register got, by step index, and its page.
    let mut pages = [(usize::MAX, 0usize); 32];
-   let mut steps = Vec::with_capacity(code.len() / 4);
+   // The constant each register holds since its last write, for the `movk`s
+   // building a wider one on top of a `mov`.
+   let mut held = [None::<u64>; 32];
+   steps.reserve(code.len() / 4);
    let words = code.as_chunks::<4>().0;
    for (index, (at, insn)) in arm64::decode_all(code, pc).enumerate() {
       let page = |rn: Reg| {
@@ -667,6 +860,14 @@ fn aarch64(code: &[u8], pc: usize) -> Vec<Step> {
                value: imm,
             }
          },
+         Insn::MovK { rd, imm, shift, .. } => {
+            held[usize::from(rd)].map_or(Op::Other, |value| {
+               Op::Imm {
+                  reg:   rd,
+                  value: value & !(0xFFFF << shift) | u64::from(imm) << shift,
+               }
+            })
+         },
          Insn::MovN { rd, imm, wide } => {
             Op::Imm {
                reg:   rd,
@@ -707,25 +908,49 @@ fn aarch64(code: &[u8], pc: usize) -> Vec<Step> {
                offset: 0,
             }
          },
+         // Windows' frames over a page: `mov x15, size / 16; bl __chkstk;
+         // sub sp, sp, x15, uxtx #4`.
+         Insn::Other(0xCB2F_73FF) if held[15].is_some() => {
+            writeback = held[15]
+               .and_then(|units| isize::try_from(units).ok())
+               .and_then(|units| units.checked_mul(-16))
+               .map(|by| (31, by));
+            Op::Other
+         },
          Insn::Other(word) => {
             let (op, moved) = arm64_other(word);
             writeback = moved;
             op
          },
+         Insn::LoadReg { .. } => {
+            words
+               .get(index)
+               .map_or(Op::Other, |&word| arm64_other(u32::from_le_bytes(word)).0)
+         },
          _ => Op::Other,
       };
+      let writes = words
+         .get(index)
+         .map_or(0, |&word| arm64_writes(u32::from_le_bytes(word)));
+      for (reg, value) in held.iter_mut().enumerate() {
+         if writes & 1 << reg != 0 {
+            *value = None;
+         }
+      }
+      if let Op::Imm { reg, value } = op
+         && let Some(slot) = held.get_mut(usize::from(reg))
+      {
+         *slot = Some(value);
+      }
       steps.push(Step {
          at,
          len: 4,
          op,
          writeback,
-         writes: words
-            .get(index)
-            .map_or(0, |&word| arm64_writes(u32::from_le_bytes(word))),
+         writes,
          native: Native::Arm64(insn),
       });
    }
-   steps
 }
 
 /// The general-purpose registers an arm64 instruction writes, `x31` aside
@@ -777,8 +1002,8 @@ const fn arm64_writes(word: u32) -> u32 {
 
 /// The forms [`arm64::decode`] leaves as [`Insn::Other`] that track stack and
 /// field values: general register pairs, unscaled and indexed single loads and
-/// stores, and `sub` of an immediate. Each comes with the base register an
-/// indexed form moves.
+/// stores, register-offset loads, and `sub` of an immediate. Each comes with
+/// the base register an indexed form moves.
 #[allow(
    clippy::cast_possible_truncation,
    clippy::cast_possible_wrap,
@@ -796,7 +1021,7 @@ fn arm64_other(word: u32) -> (Op, Option<(Reg, isize)>) {
       let imm = signed((word >> 15) & 0x7F, 7) * (4 << opc);
       return (Op::Other, Some((rn, imm)));
    }
-   if word & 0x3A00_0000 == 0x2800_0000
+   if word & 0x3E00_0000 == 0x2800_0000
       && matches!(mode, 1..=3)
       && (opc == 0 || opc == 2 || (opc == 1 && load))
    {
@@ -848,6 +1073,20 @@ fn arm64_other(word: u32) -> (Op, Option<(Reg, isize)>) {
          }
       };
       return (op, (mode != 0).then_some((rn, imm)));
+   }
+   // `ldr rt, [rn, rm{, extend {#amount}}]`: size 111 0 00 opc 1 Rm option S
+   // 10 Rn Rt, S scaling the index by the access size.
+   if word & 0x3F20_0C00 == 0x3820_0800 && opc != 0 && !prefetch {
+      let size = 1u8 << scale;
+      let op = Op::LoadIndexed {
+         reg: rt,
+         base: rn,
+         index: ((word >> 16) & 0x1F) as Reg,
+         scale: if word & 0x1000 != 0 { size } else { 1 },
+         offset: 0,
+         size,
+      };
+      return (op, None);
    }
    // `sub rd, rn, #imm{, lsl #12}`.
    if word & 0x7F80_0000 == 0x5100_0000 {

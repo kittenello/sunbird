@@ -6,10 +6,7 @@ use iced_x86::Mnemonic;
 
 use crate::{
    Found,
-   desktop::{
-      Frame,
-      layout,
-   },
+   layout,
    index::{
       Func,
       Index,
@@ -23,6 +20,12 @@ use crate::{
          self,
          Val,
       },
+   },
+   locate::{
+      CodePatch,
+      Frame,
+      rows,
+      selectable::holders,
    },
    one,
 };
@@ -38,7 +41,8 @@ const TOOLBAR_MEMBERS_ID: &[u8] = b"tb-members";
 /// take. The getter's third caller, which saves the width, takes 160 or more.
 const SMALL: usize = 0x60;
 /// How far past the call answering whether an overlay covers the workspace
-/// `Workspace::render` loads the resize handle's id.
+/// `Workspace::render` loads the resize handle's id, or calls the helper that
+/// does.
 const HANDLE_REACH: usize = 0x400;
 
 /// What collapses the channel sidebar.
@@ -51,19 +55,30 @@ const HANDLE_REACH: usize = 0x400;
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ChannelSidebar {
    /// `f32 width(&RootModel, &App)`.
-   pub width:       usize,
+   pub width:        usize,
    /// `f32 column(&RootModel, &App)`.
-   pub column:      usize,
+   pub column:       usize,
    /// `call width` in `column`, for x86 builds whose `column` opens with a
    /// `call [rip + slot]` sunhook can't move.
-   pub column_site: usize,
+   pub column_site:  usize,
    /// `publish(&RootModel, target, &App)`.
-   pub publish:     usize,
+   pub publish:      usize,
    /// `f32 rail()`, the server rail's width.
-   pub rail:        usize,
-   /// `bool covered(&RootModel, ..)`, whose `true` leaves out the resize
-   /// handle in `Workspace::render`, its only caller.
-   pub covered:     usize,
+   pub rail:         usize,
+   pub gate:         HandleGate,
+}
+
+/// What leaves out the resize handle in `Workspace::render` when true.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub enum HandleGate {
+   /// `bool covered(&RootModel, ..)` and its call in the render. Build 2383
+   /// also calls `covered` from a helper that leaves the sidebar out of a
+   /// position it computes, so x86 hooks this one call to leave that helper
+   /// alone.
+   Call { covered: usize, site: usize },
+   /// The flag byte the render reads at entry and tests after the publish,
+   /// where arm64 builds inline `covered`: its load becomes `mov wN, #1`.
+   Field(CodePatch),
 }
 
 /// Finds [`ChannelSidebar`] from `SidebarResize`'s type name.
@@ -129,13 +144,14 @@ pub fn channel_sidebar(ix: &Index<'_>) -> Found<ChannelSidebar> {
    if ix.func(rail)?.size() > SMALL {
       return Err(format!("sidebar rail width {rail:#x} is no small function"));
    }
+   let gate = covered(ix, publish.start)?;
    Ok(ChannelSidebar {
       width: width.start,
       column: column.start,
       column_site,
       publish: publish.start,
       rail,
-      covered: covered(ix, publish.start)?,
+      gate,
    })
 }
 
@@ -168,12 +184,22 @@ fn passes_stack(ix: &Index<'_>, func: &Func<'_>, width: usize, arg: Reg) -> bool
 }
 
 /// The call after `publish`'s in `Workspace::render`, the function loading the
-/// resize handle's id soon after.
-fn covered(ix: &Index<'_>, publish: usize) -> Found<usize> {
-   let (load, id) = exact_load(ix, SIDEBAR_HANDLE_ID)?;
-   let render = ix
+/// resize handle's id soon after (build 2383 moved the load into a
+/// `sidebar_resize` helper that `Workspace::render` alone calls there), and
+/// its site.
+fn covered(ix: &Index<'_>, publish: usize) -> Found<HandleGate> {
+   let (mut load, id) = exact_load(ix, SIDEBAR_HANDLE_ID)?;
+   let mut render = ix
       .function(load)
       .ok_or_else(|| format!("the sidebar handle id load at {load:#x} is in no function"))?;
+   if !render.calls().contains(&publish)
+      && let [site] = ix.call_sites(render.start)[..]
+   {
+      load = site;
+      render = ix
+         .function(site)
+         .ok_or_else(|| format!("the sidebar handle helper's call {site:#x} is in no function"))?;
+   }
    let steps = render.steps();
    let calls = steps
       .iter()
@@ -188,6 +214,11 @@ fn covered(ix: &Index<'_>, publish: usize) -> Found<usize> {
       .iter()
       .position(|&(_, callee)| callee == publish)
       .ok_or_else(|| format!("{render:?} loads the sidebar handle id but never publishes"))?;
+   if !matches!(ix.isa, Isa::X86_64 { .. })
+      && let Some(patch) = field_gate(ix, &steps, calls[after].0)
+   {
+      return patch.map(HandleGate::Field);
+   }
    let &(site, covered) = calls
       .get(after + 1)
       .ok_or("nothing is called after the sidebar width publish")?;
@@ -196,14 +227,109 @@ fn covered(ix: &Index<'_>, publish: usize) -> Found<usize> {
          "the sidebar handle id {id:#x} loads at {load:#x}, not just past {site:#x}"
       ));
    }
+   // Only x86 hooks the call itself; elsewhere hooking `covered` must reach
+   // nothing but the render, directly or through a helper (macOS) only it
+   // calls.
    let callers = ix.func(covered)?.callers();
-   if callers.len() != 1 {
+   let in_render = |caller: &Func<'_>| {
+      let outer = caller.callers().one("").map(|outer| outer.start);
+      caller.start == render.start || outer == Ok(render.start)
+   };
+   if !matches!(ix.isa, Isa::X86_64 { .. }) && !callers.iter().all(in_render) {
       return Err(format!(
          "the sidebar handle gate {covered:#x} has {} callers",
          callers.len()
       ));
    }
-   Ok(covered)
+   Ok(HandleGate::Call { covered, site })
+}
+
+/// The inlined gate: right after the publish at `publish_at` the render loads
+/// a frame slot and branches on it, and that slot's one store keeps a byte the
+/// render loaded from its state. `None` when the render tests no slot there.
+///
+/// Windows frames over a page address their slots through a register set once
+/// to `sp` past `__chkstk`, which only the epilogue restores.
+fn field_gate(ix: &Index<'_>, steps: &[Step], publish_at: usize) -> Option<Found<CodePatch>> {
+   let sp = ix.isa.sp();
+   let restores = |step: &Step| {
+      matches!(step.op, Op::Load { base, .. } | Op::LoadPair { base, .. } if base == sp)
+   };
+   let frame = steps
+      .iter()
+      .find_map(|step| {
+         match step.op {
+            Op::Move { dst, src } if src == sp => Some(dst),
+            _ => None,
+         }
+      })
+      .filter(|&reg| {
+         steps
+            .iter()
+            .filter(|step| step.writes & 1 << reg != 0 && !restores(step))
+            .count()
+            == 1
+      })
+      .unwrap_or(sp);
+   let in_frame = |base: Reg| base == sp || base == frame;
+   let after = steps.iter().position(|step| step.at == publish_at)? + 1;
+   // Builds with a `covered` call make it before any branch.
+   let window = steps
+      .get(after..after + 4)?
+      .iter()
+      .take_while(|step| !flow::calls(step))
+      .collect::<Vec<_>>();
+   let (at, offset) = window.iter().enumerate().find_map(|(at, step)| {
+      match step.op {
+         Op::Load { base, offset, .. } if in_frame(base) => Some((at, offset)),
+         _ => None,
+      }
+   })?;
+   if !window[at + 1..]
+      .iter()
+      .any(|step| matches!(step.op, Op::Branch(_)))
+   {
+      return None;
+   }
+   let stores = steps
+      .iter()
+      .enumerate()
+      .filter(|(_, step)| {
+         matches!(step.op, Op::Store { base, offset: stored, .. }
+            if in_frame(base) && stored == offset)
+      })
+      .collect::<Vec<_>>();
+   let [(store_at, store)] = stores[..] else {
+      return Some(Err(format!(
+         "the sidebar handle flag at sp+{offset:#x} has {} stores",
+         stores.len()
+      )));
+   };
+   let Op::Store {
+      value: Value::Reg(held),
+      ..
+   } = store.op
+   else {
+      return Some(Err(format!(
+         "the sidebar handle flag store {:#x} keeps no register",
+         store.at
+      )));
+   };
+   let load = steps[store_at.saturating_sub(3)..store_at]
+      .iter()
+      .rev()
+      .find(|step| {
+         matches!(step.op, Op::Load { reg, size: 1, base, .. } if reg == held && !in_frame(base))
+      });
+   let Some(load) = load else {
+      return Some(Err(format!(
+         "the sidebar handle flag store {:#x} keeps no byte the render loaded",
+         store.at
+      )));
+   };
+   // `mov wN, #1`.
+   let set = 0x5280_0020 | u32::from(held);
+   Some(CodePatch::at(ix, load.at, &set.to_le_bytes()))
 }
 
 /// The channel header toolbar's member list button, which plugin header
@@ -333,7 +459,7 @@ pub fn channel_toolbar(ix: &Index<'_>) -> Found<ChannelToolbar> {
 fn handler_store(ix: &Index<'_>, setter: usize) -> Option<(usize, usize)> {
    let button = ix.isa.slot_arg(0)?;
    let steps = ix.func(setter).ok()?.flat_steps();
-   let held = holders(ix, &steps, button);
+   let held = holders(ix.isa, &steps, button);
    let mut words = Vec::new();
    let mut vtables = Vec::new();
    flow::walk(ix.isa, &steps, |index, step, regs| {
@@ -382,7 +508,7 @@ fn handler_store(ix: &Index<'_>, setter: usize) -> Option<(usize, usize)> {
 /// The sizes `steps` copy from what `src` held on entry, through a call taking
 /// `(dst, src, len)` or x86's `rep movs`, each once.
 fn copies_from(ix: &Index<'_>, steps: &[Step], src: Reg) -> Vec<usize> {
-   let held = holders(ix, steps, src);
+   let held = holders(ix.isa, steps, src);
    let (Some(from), Some(len)) = (ix.isa.arg(1), ix.isa.arg(2)) else {
       return Vec::new();
    };
@@ -406,20 +532,6 @@ fn copies_from(ix: &Index<'_>, steps: &[Step], src: Reg) -> Vec<usize> {
    sizes.sort_unstable();
    sizes.dedup();
    sizes
-}
-
-/// Which registers hold what `entry` held on entry, a bit each, before every
-/// step.
-fn holders(ix: &Index<'_>, steps: &[Step], entry: Reg) -> Vec<u32> {
-   let mut held = Vec::with_capacity(steps.len());
-   flow::follow(ix.isa, steps, entry, |_, holds| {
-      held.push(
-         (0..32)
-            .filter(|&reg| holds(reg))
-            .fold(0, |mask, reg| mask | 1 << reg),
-      );
-   });
-   held
 }
 
 /// The calls in `func`'s flattened steps, with their indices.
@@ -476,10 +588,14 @@ pub struct ChannelRow {
    pub func:    usize,
    /// The one call setting a `ListItem` label in the row.
    pub site:    usize,
+   pub setter:  usize,
    /// What the island hands the detour, which the slot is read from.
    pub frame:   Frame,
    /// `[frame+channel]` is the row's channel id.
    pub channel: usize,
+   /// `frame+name` is the name the setter is handed, from which arm64's
+   /// entry hook on the setter finds the frame.
+   pub name:    usize,
    /// The label's `AnyElement` in the list item the setter returns.
    pub label:   usize,
    /// Where the row keeps its `window` and `cx`, when its prologue spills
@@ -498,9 +614,6 @@ pub struct RenderArgs {
    pub app:    usize,
 }
 
-/// Why a build other than Windows reports no channel row.
-pub const WINDOWS_ONLY: &str = "Windows only";
-
 /// Finds [`ChannelRow`] from the row's `sidebar-channel` id.
 ///
 /// ```text
@@ -510,10 +623,18 @@ pub const WINDOWS_ONLY: &str = "Windows only";
 /// mov [rax+8],rcx
 /// ```
 pub fn channel_row(ix: &Index<'_>) -> Found<ChannelRow> {
-   if ix.isa != (Isa::X86_64 { win64: true }) {
-      return Err(WINDOWS_ONLY.to_owned());
-   }
-   let func = ix.literal(CHANNEL_ROW_ID).one("channel row")?;
+   // A second view keys its element by the same id but builds no name label.
+   crate::locate::one_decoded("channel row", ix.literal(CHANNEL_ROW_ID), |func| {
+      if ix.isa == (Isa::X86_64 { win64: true }) {
+         frame_row(ix, func)
+      } else {
+         stack_row(ix, func)
+      }
+   })
+}
+
+/// [`channel_row`] for Win64 frames addressed from `rbp`.
+fn frame_row(ix: &Index<'_>, func: Func<'_>) -> Found<ChannelRow> {
    let steps = func.steps();
    let names = ix.text(CHANNEL_NAME_ID);
    let loads = steps
@@ -570,24 +691,197 @@ pub fn channel_row(ix: &Index<'_>) -> Found<ChannelRow> {
          }
       })
       .ok_or("the channel id is not loaded from the frame")?;
-   let (call_at, label) = label_call(ix, &steps, stored_at, (loaded_at, channel))?;
+   let (call_at, label, name) = label_call(ix, &steps, stored_at, (loaded_at, channel))?;
    let call = steps[call_at];
-   let hookable = match ix.image.read(call.at, 2) {
-      Some([0xE8, _]) => call.len == 5,
-      Some([0xFF, 0x15]) => call.len == 6,
-      _ => false,
+   let Op::Call(setter) = call.op else {
+      return Err(format!("the label call at {:#x} is no direct call", call.at));
    };
-   if !hookable {
+   if !rows::hookable(ix, &call) {
       return Err(format!("the label call at {:#x} cannot be hooked", call.at));
    }
    Ok(ChannelRow {
       func: func.start,
       site: call.at,
+      setter,
       frame: Frame::Reg(iced_x86::Register::RBP),
       channel,
+      name: usize::try_from(name).map_err(|_| "the name sits below the frame")?,
       label,
       args: render_args(ix, &steps, call_at),
    })
+}
+
+/// The channel id's offset in its `ElementId` below the name's pointer.
+const CHANNEL_BELOW_NAME: isize = 0x10;
+
+/// [`channel_row`] for frames addressed from the stack pointer, System V's
+/// and arm64's, whose outlined stubs store the id's fields straight to `sp`.
+///
+/// The row stores the `ch-name` literal into the name's id and the channel id
+/// it loaded from a stack slot 16 bytes below it, then hands the label setter
+/// three stack slots, the name last. Slots are relative to the stack pointer
+/// at that call.
+fn stack_row(ix: &Index<'_>, func: Func<'_>) -> Found<ChannelRow> {
+   let steps = func.flat_steps();
+   let names = ix.text(CHANNEL_NAME_ID);
+   let window = ix.isa.slot_arg(1).ok_or("no window argument register")?;
+   let app = ix.isa.slot_arg(2).ok_or("no app argument register")?;
+   let FrameAccesses {
+      stores,
+      writes,
+      spills,
+      calls,
+   } = frame_accesses(ix, &steps, [window, app]);
+
+   let literal_stores = stores
+      .iter()
+      .filter(|(_, _, val)| matches!(val, Val::Addr(target) if names.contains(target)))
+      .map(|&(index, slot, _)| (index, slot))
+      .collect::<Vec<_>>();
+   let (name_at, name_field) = one("channel name id store", &literal_stores)?;
+   let channels = stores
+      .iter()
+      .filter(|&&(index, slot, _)| {
+         index.abs_diff(name_at) <= ID_WINDOW && slot == name_field - CHANNEL_BELOW_NAME
+      })
+      .filter_map(|&(index, _, val)| {
+         match val {
+            Val::Spilled { slot, bias: 0 } => Some((index, slot)),
+            _ => None,
+         }
+      })
+      .collect::<Vec<_>>();
+   let (stored_at, channel) = one("channel id store", &channels)?;
+
+   let setters = calls
+      .iter()
+      .filter_map(|&(index, callee, sp, passed)| {
+         Some((index, callee, sp, passed, label_slot(ix, callee)?))
+      })
+      .collect::<Vec<_>>();
+   let (call_at, setter, sp_at, passed, label) = one("channel row label setter call", &setters)?;
+   let call = steps[call_at];
+   if call_at < stored_at || ix.function(call.at).map(|it| it.start) != Some(func.start) {
+      return Err(format!(
+         "the label call at {:#x} is not the row's own after the name",
+         call.at
+      ));
+   }
+   let Val::Stack(sp_at) = sp_at else {
+      return Err(format!("the stack pointer is lost at the label call {:#x}", call.at));
+   };
+   let Some(Val::Stack(name)) = passed[2] else {
+      return Err(format!("the label call at {:#x} passes no name slot", call.at));
+   };
+   if !passed.iter().all(|arg| matches!(arg, Some(Val::Stack(_)))) {
+      return Err(format!("the label call at {:#x} passes no stack slots", call.at));
+   }
+   if matches!(ix.isa, Isa::X86_64 { .. }) && !rows::hookable(ix, &call) {
+      return Err(format!("the label call at {:#x} cannot be hooked", call.at));
+   }
+   let overlaps = |slot: isize, from: usize| {
+      writes.iter().any(|&(index, at, size)| {
+         (from..call_at).contains(&index)
+            && if size == 0 { at == slot } else { at < slot + 8 && slot < at + size }
+      })
+   };
+   if overlaps(channel, stored_at) {
+      return Err("the channel id slot changes before the label call".to_owned());
+   }
+   let from_sp = |slot: isize| usize::try_from(slot - sp_at).ok();
+   let spill = |reg: Reg| {
+      let (index, _, slot) = spills.iter().find(|&&(index, of, _)| of == reg && index < call_at)?;
+      (!overlaps(*slot, index + 1)).then_some(())?;
+      from_sp(*slot)
+   };
+   let args = spill(window).zip(spill(app)).map(|(window, app)| RenderArgs { window, app });
+   Ok(ChannelRow {
+      func: func.start,
+      site: call.at,
+      setter,
+      frame: Frame::Stack,
+      channel: from_sp(channel).ok_or("the channel id sits below the stack pointer")?,
+      name: from_sp(name).ok_or("the name sits below the stack pointer")?,
+      label,
+      args,
+   })
+}
+
+/// What one walk over a row addressing its frame from the stack pointer finds,
+/// each with its step's index and slots relative to the stack pointer on
+/// entry.
+struct FrameAccesses {
+   /// 8-byte register stores, with the value stored.
+   stores: Vec<(usize, isize, Val)>,
+   /// Every write and its bytes, 0 for taking a slot's address.
+   writes: Vec<(usize, isize, isize)>,
+   /// Stores of what an argument register held on entry, with the register.
+   spills: Vec<(usize, Reg, isize)>,
+   /// Direct calls with the stack pointer and the return slot, first and
+   /// second slot arguments.
+   calls:  Vec<(usize, usize, Val, [Option<Val>; 3])>,
+}
+
+fn frame_accesses(ix: &Index<'_>, steps: &[Step], args: [Reg; 2]) -> FrameAccesses {
+   let held = args.map(|reg| holders(ix.isa, steps, reg));
+   let sp = usize::from(ix.isa.sp());
+   let mut found = FrameAccesses {
+      stores: Vec::new(),
+      writes: Vec::new(),
+      spills: Vec::new(),
+      calls:  Vec::new(),
+   };
+   flow::walk(ix.isa, steps, |index, step, regs| {
+      let at = |base: Reg, offset: isize| {
+         match regs[usize::from(base)] {
+            Val::Stack(slot) => Some(slot + offset),
+            _ => None,
+         }
+      };
+      match step.op {
+         Op::Store {
+            value,
+            base,
+            offset,
+            size,
+         } => {
+            let Some(slot) = at(base, offset) else {
+               return;
+            };
+            found.writes.push((index, slot, isize::from(size)));
+            if let (Value::Reg(reg), 8) = (value, size) {
+               found.stores.push((index, slot, regs[usize::from(reg)]));
+               let spilled = args
+                  .iter()
+                  .zip(&held)
+                  .find(|(_, mask)| mask[index] & 1 << reg != 0);
+               found
+                  .spills
+                  .extend(spilled.map(|(&arg, _)| (index, arg, slot)));
+            }
+         },
+         Op::StorePair {
+            base, offset, size, ..
+         } => {
+            let write = at(base, offset).map(|slot| (index, slot, 2 * isize::from(size)));
+            found.writes.extend(write);
+         },
+         Op::Offset { base, offset, .. } => {
+            found.writes.extend(at(base, offset).map(|slot| (index, slot, 0)));
+         },
+         Op::Call(callee) => {
+            let arg = |reg: Option<Reg>| reg.map(|reg| regs[usize::from(reg)]);
+            let passed = [
+               Some(regs[usize::from(ix.isa.sret())]),
+               arg(ix.isa.slot_arg(0)),
+               arg(ix.isa.slot_arg(1)),
+            ];
+            found.calls.push((index, callee, regs[sp], passed));
+         },
+         _ => {},
+      }
+   });
+   found
 }
 
 /// Where the row's prologue spills its third and fourth arguments, both left
@@ -626,7 +920,7 @@ fn label_call(
    steps: &[Step],
    stored_at: usize,
    (loaded_at, slot): (usize, usize),
-) -> Found<(usize, usize)> {
+) -> Found<(usize, usize, isize)> {
    let setters = steps
       .iter()
       .enumerate()
@@ -639,11 +933,18 @@ fn label_call(
       .collect::<Vec<_>>();
    let (call_at, label) = one("channel row label setter call", &setters)?;
    if call_at < stored_at {
-      return Err(format!("the label is set at {:#x}, before the name", steps[call_at].at));
+      return Err(format!(
+         "the label is set at {:#x}, before the name",
+         steps[call_at].at
+      ));
    }
    let call = steps[call_at];
    let args = (0..3)
-      .map(|arg| ix.isa.arg(arg).and_then(|reg| frame_arg(ix, steps, call_at, reg)))
+      .map(|arg| {
+         ix.isa
+            .arg(arg)
+            .and_then(|reg| frame_arg(ix, steps, call_at, reg))
+      })
       .collect::<Option<Vec<_>>>()
       .ok_or_else(|| format!("the label call at {:#x} passes no frame slots", call.at))?;
    // The name element is built by the first call after its id, into the slot
@@ -652,7 +953,10 @@ fn label_call(
       .find(|&at| flow::calls(&steps[at]))
       .and_then(|at| frame_arg(ix, steps, at, ix.isa.arg(0)?));
    if built != Some(args[2]) {
-      return Err(format!("the label call at {:#x} is not handed the name", call.at));
+      return Err(format!(
+         "the label call at {:#x} is not handed the name",
+         call.at
+      ));
    }
    if let Some(step) = steps[loaded_at + 1..call_at]
       .iter()
@@ -660,7 +964,7 @@ fn label_call(
    {
       return Err(format!("the channel id slot changes at {:#x}", step.at));
    }
-   Ok((call_at, label))
+   Ok((call_at, label, args[2]))
 }
 
 /// The index of the instruction that last set `reg` before `at`, or `None`
@@ -732,12 +1036,19 @@ fn label_slot(ix: &Index<'_>, setter: usize) -> Option<usize> {
    if func.size() > MAX_LABEL_SETTER {
       return None;
    }
-   let named = func.loads().into_iter().any(|addr| {
-      ix.location_at(addr)
+   // macOS builds can load the location in an outlined stub.
+   let named = func.flat_steps().iter().any(|step| {
+      let (Op::Addr { target, .. } | Op::Global { target, .. }) = step.op else {
+         return false;
+      };
+      ix.location_at(target)
          .is_some_and(|location| ix.str_of(location.file).ends_with(LIST_ITEM_SOURCE))
    });
    if !named {
       return None;
+   }
+   if ix.isa != (Isa::X86_64 { win64: true }) {
+      return item_field(ix, &func);
    }
    let steps = func.steps();
    if !returns_sret(ix, &steps) {
@@ -803,7 +1114,30 @@ fn returns_sret(ix: &Index<'_>, steps: &[Step]) -> bool {
    let Op::Move { src: kept, .. } = steps[returned].op else {
       return false;
    };
-   setter_of(ix, steps, returned, kept).is_some_and(|saved| {
-      matches!(steps[saved].op, Op::Move { dst, src } if dst == kept && src == sret)
-   })
+   setter_of(ix, steps, returned, kept).is_some_and(
+      |saved| matches!(steps[saved].op, Op::Move { dst, src } if dst == kept && src == sret),
+   )
+}
+
+/// The one field of the item a System V or arm64 label setter takes the
+/// address of, to drop the old label in place. The item stays in a
+/// callee-saved register, where Win64 spills it.
+fn item_field(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
+   let steps = func.flat_steps();
+   let held = holders(ix.isa, &steps, ix.isa.slot_arg(0)?);
+   let mut fields = steps
+      .iter()
+      .zip(&held)
+      .filter_map(|(step, mask)| {
+         match step.op {
+            Op::Offset { base, offset, .. } if mask & 1 << base != 0 && offset > 0 => {
+               usize::try_from(offset).ok()
+            },
+            _ => None,
+         }
+      })
+      .collect::<Vec<_>>();
+   fields.sort_unstable();
+   fields.dedup();
+   one("list item label field", &fields).ok()
 }

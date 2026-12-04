@@ -38,10 +38,7 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_sigs::locate::mana_theme::{
-   self,
-   ManaThemeLayout,
-};
+use phoenix_sigs::locate::mana_theme::ManaThemeLayout;
 use phoenix_themes::{
    Color,
    ResolvedPalette,
@@ -339,7 +336,7 @@ const fn layout_within_bounds(size: usize, colors_size: usize, layout: ManaTheme
 /// Locates, self-tests, and hooks `App::set_global::<ManaTheme>` during
 /// `prepare()`.
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found = match crate::located::get("mana_theme::mana_theme", || mana_theme::mana_theme(ix)) {
+   let found = match crate::located::MANA_THEME.get(ix) {
       Ok(found) => found,
       Err(err) => {
          log::warn!("mana theme: {err}, semantic themes disabled");

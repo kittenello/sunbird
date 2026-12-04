@@ -16,10 +16,7 @@ use std::sync::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_sigs::locate::media_viewer::{
-   self,
-   AvatarViewer,
-};
+use phoenix_sigs::locate::media_viewer::AvatarViewer;
 
 /// `fn(out: &mut ViewerStart, url, len, animated, options) -> out`. The small
 /// arguments ride in whole registers or stack slots, so they pass through as
@@ -32,9 +29,7 @@ static UNLOCKED: AtomicBool = AtomicBool::new(false);
 
 /// Hooks the avatar viewer's builder from [`crate::prepare`].
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found = match crate::located::get("media_viewer::avatar_viewer", || {
-      media_viewer::avatar_viewer(ix)
-   }) {
+   let found = match crate::located::AVATAR_VIEWER.get(ix) {
       Ok(found) => found,
       Err(err) => {
          log::warn!("avatar viewer: {err}, avatars stay locked");

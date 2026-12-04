@@ -1,20 +1,26 @@
-//! APK Signature Scheme v3 with phoenix's key and the proof of rotation from
-//! the key earlier builds used (see `keys/README.md`), so either kind of
-//! install updates in place. v3 only, since v1 and v2 would need the old
-//! private key, so Android 9+.
+//! APK Signature Schemes v2 and v3 with phoenix's key. v3 carries the proof of
+//! rotation from the key earlier builds used (see `keys/README.md`), so either
+//! kind of install updates in place on Android 9+. Android 7 and 8 only read
+//! v2, which has no rotation, so there a patched build installs fresh.
 
-use std::borrow::Cow;
+use std::{
+   borrow::Cow,
+   mem,
+   num::NonZero,
+   panic,
+   sync::atomic::{
+      AtomicUsize,
+      Ordering,
+   },
+   thread,
+};
 
 use rsa::{
-   RsaPrivateKey,
-   pkcs1v15::SigningKey,
+   Pkcs1v15Sign,
+   PrivateKey,
    pkcs8::{
       DecodePrivateKey,
       EncodePublicKey,
-   },
-   signature::{
-      SignatureEncoding,
-      Signer,
    },
    traits::PublicKeyParts,
 };
@@ -36,7 +42,12 @@ const CERTIFICATE: &[u8] = include_bytes!("../keys/phoenix.der");
 /// attribute value.
 const LINEAGE: &[u8] = include_bytes!("../keys/lineage");
 
+const V2_BLOCK: u32 = 0x7109_871A;
 const V3_BLOCK: u32 = 0xF053_68C0;
+/// v2's stripping protection, so Android 9+ rejects the APK if the v3 block is
+/// removed.
+const STRIPPING_PROTECTION: u32 = 0xBEEF_F00D;
+const V3_SCHEME: u32 = 3;
 const PROOF_OF_ROTATION: u32 = 0x3BA0_6F8C;
 const ROTATION_MIN_SDK: u32 = 28;
 const MAX_SDK: u32 = 0x7FFF_FFFF;
@@ -71,12 +82,21 @@ impl Hash {
          Self::Sha512 => run::<Sha512>(parts),
       }
    }
+
+   /// The digest of one chunk, given as the slices of the parts it spans.
+   fn chunk(self, slices: &[&[u8]]) -> Result<Vec<u8>, Error> {
+      let size = le32(slices.iter().map(|slice| slice.len()).sum())?;
+      let parts = [&[0xA5][..], &size]
+         .into_iter()
+         .chain(slices.iter().copied());
+      Ok(self.digest(&parts.collect::<Vec<_>>()))
+   }
 }
 
 /// Signs `archive`: the signing block goes in front of the central directory
 /// and the end record points past it.
 pub fn sign(archive: &mut Archive<'_>) -> Result<(), Error> {
-   let key = RsaPrivateKey::from_pkcs8_der(KEY).map_err(|source| Error::Key(source.to_string()))?;
+   let key = PrivateKey::from_pkcs8_der(KEY).map_err(|source| Error::Key(source.to_string()))?;
    let public = key
       .to_public_key()
       .to_public_key_der()
@@ -94,49 +114,65 @@ pub fn sign(archive: &mut Archive<'_>) -> Result<(), Error> {
    let (entries, rest) = archive.parts.split_at(directory);
    let mut chunks = Vec::new();
    for section in [entries, &rest[..1], &rest[1..]] {
-      digest_section(hash, section, &mut chunks)?;
+      split_section(section, &mut chunks);
    }
-   let count = le32(chunks.len())?;
+   let digests = digest_chunks(hash, &chunks)?;
+   let count = le32(digests.len())?;
    let mut top = vec![&[0x5A][..], &count];
-   top.extend(chunks.iter().map(Vec::as_slice));
+   top.extend(digests.iter().map(Vec::as_slice));
    let digest = hash.digest(&top);
 
    let algorithm = hash.algorithm().to_le_bytes();
+   let digests = prefixed(&prefixed(&[&algorithm[..], &prefixed(&digest)?].concat())?)?;
+   let certificates = prefixed(&prefixed(CERTIFICATE)?)?;
+   let public = prefixed(public.as_bytes())?;
+   let sign_data = |data: &[u8]| -> Result<Vec<u8>, Error> {
+      let padding = match hash {
+         Hash::Sha256 => Pkcs1v15Sign::new::<Sha256>(),
+         Hash::Sha512 => Pkcs1v15Sign::new::<Sha512>(),
+      };
+      let signature = key
+         .sign(padding, &hash.digest(&[data]))
+         .map_err(|source| Error::Key(source.to_string()))?;
+      prefixed(&prefixed(
+         &[&algorithm[..], &prefixed(&signature)?].concat(),
+      )?)
+   };
+
+   let v2_attributes = prefixed(&prefixed(
+      &[STRIPPING_PROTECTION.to_le_bytes(), V3_SCHEME.to_le_bytes()].concat(),
+   )?)?;
+   let v2_data = [&digests[..], &certificates, &v2_attributes].concat();
+   let v2_signers = prefixed(&prefixed(
+      &[&prefixed(&v2_data)?[..], &sign_data(&v2_data)?, &public].concat(),
+   )?)?;
+
    let sdk = [ROTATION_MIN_SDK.to_le_bytes(), MAX_SDK.to_le_bytes()].concat();
-   let attributes = prefixed(&prefixed(
+   let v3_attributes = prefixed(&prefixed(
       &[&PROOF_OF_ROTATION.to_le_bytes()[..], lineage].concat(),
    )?)?;
-   let signed_data = [
-      prefixed(&prefixed(&[&algorithm[..], &prefixed(&digest)?].concat())?)?,
-      prefixed(&prefixed(CERTIFICATE)?)?,
-      sdk.clone(),
-      attributes,
-   ]
-   .concat();
-   let signature = match hash {
-      Hash::Sha256 => SigningKey::<Sha256>::new(key).sign(&signed_data).to_vec(),
-      Hash::Sha512 => SigningKey::<Sha512>::new(key).sign(&signed_data).to_vec(),
-   };
-   let signers = prefixed(&prefixed(
+   let v3_data = [&digests[..], &certificates, &sdk, &v3_attributes].concat();
+   let v3_signers = prefixed(&prefixed(
       &[
-         prefixed(&signed_data)?,
-         sdk,
-         prefixed(&prefixed(
-            &[&algorithm[..], &prefixed(&signature)?].concat(),
-         )?)?,
-         prefixed(public.as_bytes())?,
+         &prefixed(&v3_data)?[..],
+         &sdk,
+         &sign_data(&v3_data)?,
+         &public,
       ]
       .concat(),
    )?)?;
 
-   let pair = [
-      &((4 + signers.len()) as u64).to_le_bytes()[..],
-      &V3_BLOCK.to_le_bytes(),
-      &signers,
-   ]
-   .concat();
-   let size = ((pair.len() + 8 + MAGIC.len()) as u64).to_le_bytes();
-   let block = [&size[..], &pair, &size, MAGIC].concat();
+   let pair = |id: u32, signers: &[u8]| {
+      [
+         &((4 + signers.len()) as u64).to_le_bytes()[..],
+         &id.to_le_bytes(),
+         signers,
+      ]
+      .concat()
+   };
+   let pairs = [pair(V2_BLOCK, &v2_signers), pair(V3_BLOCK, &v3_signers)].concat();
+   let size = ((pairs.len() + 8 + MAGIC.len()) as u64).to_le_bytes();
+   let block = [&size[..], &pairs, &size, MAGIC].concat();
 
    let start = le32(entries.iter().map(|part| part.len()).sum::<usize>() + block.len())?;
    let end = archive.parts[directory + 1].to_mut();
@@ -145,40 +181,66 @@ pub fn sign(archive: &mut Archive<'_>) -> Result<(), Error> {
    Ok(())
 }
 
-/// Digests of the 1 MiB chunks of one section, which may span parts but never
-/// another section.
-fn digest_section(
-   hash: Hash,
-   parts: &[Cow<'_, [u8]>],
-   out: &mut Vec<Vec<u8>>,
-) -> Result<(), Error> {
-   let chunk = |out: &mut Vec<Vec<u8>>, bytes: &[u8]| -> Result<(), Error> {
-      out.push(hash.digest(&[&[0xA5], &le32(bytes.len())?, bytes]));
-      Ok(())
-   };
-   let mut pending = Vec::with_capacity(CHUNK);
+/// Splits one section into 1 MiB chunks, each the slices of the parts it
+/// spans. A chunk may span parts but never another section.
+fn split_section<'p>(parts: &'p [Cow<'_, [u8]>], out: &mut Vec<Vec<&'p [u8]>>) {
+   let mut chunk = Vec::new();
+   let mut filled = 0;
    for part in parts {
       let mut rest = &part[..];
-      if !pending.is_empty() {
-         let take = rest.len().min(CHUNK - pending.len());
-         pending.extend_from_slice(&rest[..take]);
-         rest = &rest[take..];
-         if pending.len() < CHUNK {
-            continue;
+      while !rest.is_empty() {
+         let (head, tail) = rest.split_at(rest.len().min(CHUNK - filled));
+         chunk.push(head);
+         filled += head.len();
+         rest = tail;
+         if filled == CHUNK {
+            out.push(mem::take(&mut chunk));
+            filled = 0;
          }
-         chunk(out, &pending)?;
-         pending.clear();
       }
-      let (whole, remainder) = rest.as_chunks::<CHUNK>();
-      for piece in whole {
-         chunk(out, piece)?;
+   }
+   if !chunk.is_empty() {
+      out.push(chunk);
+   }
+}
+
+/// The digests of `chunks` in order. Chunks are hashed independently, so on
+/// native targets threads take them one at a time from a shared index.
+fn digest_chunks(hash: Hash, chunks: &[Vec<&[u8]>]) -> Result<Vec<Vec<u8>>, Error> {
+   let threads = if cfg!(target_arch = "wasm32") {
+      1
+   } else {
+      thread::available_parallelism().map_or(1, NonZero::get)
+   };
+   let next = AtomicUsize::new(0);
+   let work = || {
+      let mut done = Vec::new();
+      loop {
+         let index = next.fetch_add(1, Ordering::Relaxed);
+         let Some(chunk) = chunks.get(index) else {
+            return Ok::<_, Error>(done);
+         };
+         done.push((index, hash.chunk(chunk)?));
       }
-      pending.extend_from_slice(remainder);
-   }
-   if !pending.is_empty() {
-      chunk(out, &pending)?;
-   }
-   Ok(())
+   };
+   let mut done = thread::scope(|scope| {
+      // A thread the OS refuses leaves its share to the others, this one
+      // included.
+      let workers = (1..threads.min(chunks.len()))
+         .filter_map(|_| thread::Builder::new().spawn_scoped(scope, work).ok())
+         .collect::<Vec<_>>();
+      let mut done = work()?;
+      for worker in workers {
+         done.extend(
+            worker
+               .join()
+               .unwrap_or_else(|panic| panic::resume_unwind(panic))?,
+         );
+      }
+      Ok::<_, Error>(done)
+   })?;
+   done.sort_unstable_by_key(|&(index, _)| index);
+   Ok(done.into_iter().map(|(_, digest)| digest).collect())
 }
 
 /// `bytes` behind its u32 length.

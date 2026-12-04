@@ -23,7 +23,7 @@
 fn main() {
    misstep::install_panic_hook();
    if let Err(err) = windows::run() {
-      windows::alert(&format!("{err:?}"));
+      windows::alert(&windows::describe(&err));
       std::process::exit(1);
    }
 }
@@ -72,6 +72,17 @@ mod windows {
       process_id: u32,
       thread_id:  u32,
    }
+
+   const LAUNCHER_ASSET: &str = if cfg!(target_arch = "aarch64") {
+      "sunbird-windows-aarch64.exe"
+   } else {
+      "sunbird-windows-x86_64.exe"
+   };
+   const LOADER_ASSET: &str = if cfg!(target_arch = "aarch64") {
+      "phoenix-windows-aarch64.dll"
+   } else {
+      "phoenix-windows-x86_64.dll"
+   };
 
    const CREATE_SUSPENDED: u32 = 0x4;
    const MEM_COMMIT_RESERVE: u32 = 0x3000;
@@ -170,6 +181,21 @@ mod windows {
             0x10,
          )
       };
+   }
+
+   /// `err` for a person: its outermost context, a sentence saying what
+   /// happened and what to do, then the rest as details for a bug report.
+   pub fn describe(err: &misstep::Report) -> String {
+      let mut contexts = err.contexts().iter().rev();
+      let Some(headline) = contexts.next() else {
+         return err.to_string();
+      };
+      let details = contexts
+         .map(ToString::to_string)
+         .chain(err.chain().map(ToString::to_string))
+         .collect::<Vec<_>>()
+         .join(": ");
+      format!("{headline}\n\nDetails: {details}")
    }
 
    /// Asks a yes or no question, true for yes.
@@ -349,7 +375,10 @@ mod windows {
    const SELF_UPDATED: &str = "SUNBIRD_SELF_UPDATED";
 
    pub fn run() -> misstep::Result<()> {
-      let local = PathBuf::from(env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is unset")?);
+      let local = env::var_os("LOCALAPPDATA")
+         .filter(|dir| !dir.is_empty())
+         .map(PathBuf::from)
+         .context("Windows didn't say where your AppData folder is (LOCALAPPDATA is unset).")?;
       let home = local.join("Sunbird");
       let self_updated = env::var_os(SELF_UPDATED).is_some();
       // SAFETY: the launcher is single-threaded. Removed so Discord and the
@@ -401,7 +430,9 @@ mod windows {
       } else {
          return Ok(());
       };
-      let dll = dll.canonicalize()?;
+      let dll = dll
+         .canonicalize()
+         .context("Sunbird couldn't find its phoenix.dll. Open Sunbird again to download it.")?;
       args.next_if(|arg| arg == "--");
       let args: Vec<OsString> = args.collect();
 
@@ -447,7 +478,10 @@ mod windows {
       }
 
       set_restart_env(&launcher, explicit.as_ref().map(|_| dll.as_path()), no_runtime);
-      launch(&exe, &app, &dll, &args)
+      launch(&exe, &app, &dll, &args).context(
+         "Sunbird couldn't start Discord. If an antivirus blocked it, allow Sunbird and open it \
+          again.",
+      )
    }
 
    fn set_restart_env(launcher: &Path, explicit_dll: Option<&Path>, no_runtime: bool) {
@@ -582,7 +616,9 @@ mod windows {
       let me = env::current_exe()?;
       let copied = !same_file(&me, &launcher);
       if copied {
-         fs::copy(&me, &launcher).context("copying the launcher")?;
+         fs::copy(&me, &launcher).with_context(|| {
+            format!("Sunbird couldn't install itself into {}.", home.display())
+         })?;
          // Missing shortcuts never stop Discord from starting, and a shortcut
          // the user deleted stays deleted until they run the installer again.
          let _ = crate::shortcuts::sync(local, &launcher, false);
@@ -600,7 +636,7 @@ mod windows {
          // launcher.
          if auto
             && !self_updated
-            && let Some(expected) = launcher_crc(&manifest)
+            && let Some(expected) = listed_crc(&manifest, LAUNCHER_ASSET)
             && self_update(&site, &launcher, expected).unwrap_or(false)
          {
             return Ok(false);
@@ -609,7 +645,13 @@ mod windows {
       });
       match updated {
          Ok(false) => Ok(None),
-         Err(err) if !dll.is_file() => Err(err.context("downloading phoenix.dll")),
+         Err(err) if !dll.is_file() => {
+            Err(err.context(
+               "Sunbird couldn't download its files, so Discord wasn't started.\n\nCheck your \
+                internet connection, then open Sunbird again. A Wi-Fi sign-in page or an \
+                antivirus can also block the download.",
+            ))
+         },
          _ => Ok(Some(dll)),
       }
    }
@@ -621,7 +663,7 @@ mod windows {
          return Ok(false);
       }
       let fresh = launcher.with_file_name(format!("sunbird.exe.{}.new", std::process::id()));
-      let url = format!("{site}/plugins/sunbird-windows-x86_64.exe");
+      let url = format!("{site}/plugins/{LAUNCHER_ASSET}");
       let installed = crate::http::download(&url, &fresh, Duration::from_secs(60)).and_then(|()| {
          if !is_launcher(&fs::read(&fresh)?, expected) {
             misstep::bail!("the downloaded sunbird.exe is not the one version.json lists");
@@ -644,10 +686,11 @@ mod windows {
       bytes.starts_with(b"MZ") && crc32fast::hash(bytes) == expected
    }
 
-   /// `launcher_crcs["sunbird-windows-x86_64.exe"]` from `version.json`.
-   fn launcher_crc(manifest: &str) -> Option<u32> {
-      const KEY: &str = "\"sunbird-windows-x86_64.exe\"";
-      let rest = manifest[manifest.find(KEY)? + KEY.len()..]
+   /// The CRC-32 `version.json` lists for `file`, in `launcher_crcs` or
+   /// `loader_crcs`.
+   fn listed_crc(manifest: &str, file: &str) -> Option<u32> {
+      let key = format!("\"{file}\"");
+      let rest = manifest[manifest.find(&key)? + key.len()..]
          .trim_start()
          .strip_prefix(':')?
          .trim_start();
@@ -714,12 +757,14 @@ mod windows {
       if dll.is_file() && fs::read_to_string(&stamp).is_ok_and(|have| have.trim() == version) {
          return Ok(());
       }
+      let expected = listed_crc(manifest, LOADER_ASSET)
+         .context("version.json lists no CRC-32 for the loader")?;
       // Per process, so a second launch mid-download writes its own file.
       let fresh = home.join(format!("phoenix.dll.{}.new", std::process::id()));
       // Discord waits on this download. With a DLL to fall back on, a slow one
       // gives up sooner; a first install has nothing else, so it keeps trying.
       let attempts = if dll.is_file() { 1 } else { 3 };
-      let url = format!("{site}/plugins/phoenix-windows-x86_64.dll");
+      let url = format!("{site}/plugins/{LOADER_ASSET}");
       let mut downloaded = crate::http::download(&url, &fresh, Duration::from_secs(60));
       for _ in 1..attempts {
          if downloaded.is_ok() {
@@ -732,11 +777,12 @@ mod windows {
          let _ = fs::remove_file(&fresh);
          return Err(err);
       }
-      // A captive portal or a wrong deploy still writes its body here;
-      // swapping that in would leave Discord without a working DLL.
-      if !is_loader(&fresh) {
+      // A captive portal, a wrong deploy or a cut-off transfer still writes
+      // its body here, and Discord then can't load it and shows the access
+      // gate with no error.
+      if !fs::read(&fresh).is_ok_and(|bytes| is_loader(&bytes, expected)) {
          let _ = fs::remove_file(&fresh);
-         misstep::bail!("the downloaded phoenix.dll is not a Windows loader");
+         misstep::bail!("the downloaded phoenix.dll doesn't match the one version.json lists");
       }
       if let Err(install) = replace(dll, &fresh) {
          // A failed swap must not leave Sunbird without a DLL: the one moved
@@ -751,15 +797,13 @@ mod windows {
       Ok(())
    }
 
-   /// Whether `path` is a Windows PE image carrying the version marker every
-   /// loader is built with (`crates/runtime/src/update.rs`).
-   fn is_loader(path: &Path) -> bool {
-      fs::read(path).is_ok_and(|bytes| {
-         bytes.starts_with(b"MZ")
-            && bytes
-               .windows(16)
-               .any(|window| window == b"phoenix-version:")
-      })
+   /// Whether `bytes` are a PE image with CRC-32 `expected`, carrying the
+   /// version marker every loader is built with (`crates/runtime/src/update.rs`).
+   fn is_loader(bytes: &[u8], expected: u32) -> bool {
+      is_launcher(bytes, expected)
+         && bytes
+            .windows(16)
+            .any(|window| window == b"phoenix-version:")
    }
 
    /// `"loader": "<version>"` from `version.json`.
@@ -823,16 +867,34 @@ mod windows {
       }
 
       #[test]
-      fn reads_the_launcher_crc() {
-         let manifest = "{\n  \"loader\": \"1\",\n  \"launcher_crcs\": {\n    \
-                         \"sunbird-linux.sh\": 7,\n    \"sunbird-windows-x86_64.exe\": \
-                         3735928559\n  },\n  \"plugins\": {}\n}";
-         assert_eq!(super::launcher_crc(manifest), Some(0xDEAD_BEEF));
-         assert_eq!(super::launcher_crc("{\"loader\": \"1\"}"), None);
+      fn reads_listed_crcs() {
+         const EXE: &str = "sunbird-windows-x86_64.exe";
+         const DLL: &str = "phoenix-windows-x86_64.dll";
+         let manifest = "{\n  \"loader\": \"1\",\n  \"loader_crcs\": {\n    \
+                         \"phoenix-windows-x86_64.dll\": 169525743\n  },\n  \
+                         \"launcher_crcs\": {\n    \"sunbird-linux.sh\": 7,\n    \
+                         \"sunbird-windows-x86_64.exe\": 3735928559\n  },\n  \"plugins\": {}\n}";
+         assert_eq!(super::listed_crc(manifest, EXE), Some(0xDEAD_BEEF));
+         assert_eq!(super::listed_crc(manifest, DLL), Some(169_525_743));
+         assert_eq!(super::listed_crc("{\"loader\": \"1\"}", DLL), None);
+         assert_eq!(super::listed_crc("{\"sunbird-windows-x86_64.exe\": \"x\"}", EXE), None);
+      }
+
+      #[test]
+      fn describes_errors_for_people() {
+         use misstep::ResultExt as _;
+
+         fn download() -> misstep::Result<()> {
+            Err(std::io::Error::other("HTTP 404")).context("fetching version.json")?;
+            Ok(())
+         }
+         let err = download().context("Sunbird couldn't download its files.").unwrap_err();
          assert_eq!(
-            super::launcher_crc("{\"sunbird-windows-x86_64.exe\": \"x\"}"),
-            None
+            super::describe(&err),
+            "Sunbird couldn't download its files.\n\nDetails: fetching version.json: HTTP 404"
          );
+         let bare: misstep::Report = std::io::Error::other("no context").into();
+         assert_eq!(super::describe(&bare), "no context");
       }
 
       #[test]

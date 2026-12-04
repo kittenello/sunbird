@@ -63,7 +63,7 @@ impl Constants {
    clippy::cast_sign_loss,
    reason = "each field is masked to its encoded width before the cast"
 )]
-pub fn decode(image: &Image<'_>, code: &[u8], start: usize) -> Vec<Step> {
+pub fn decode(image: &Image<'_>, code: &[u8], start: usize, steps: &mut Vec<Step>) {
    let halves = code
       .as_chunks::<2>()
       .0
@@ -74,7 +74,7 @@ pub fn decode(image: &Image<'_>, code: &[u8], start: usize) -> Vec<Step> {
       values: [(usize::MAX, 0); 16],
       step:   0,
    };
-   let mut steps = Vec::with_capacity(halves.len());
+   steps.reserve(halves.len());
    let mut index = 0;
    while index < halves.len() {
       let at = start + index * 2;
@@ -101,7 +101,10 @@ pub fn decode(image: &Image<'_>, code: &[u8], start: usize) -> Vec<Step> {
          )
       };
       let by_op = match op {
-         Op::Imm { reg, .. } | Op::Addr { reg, .. } | Op::Load { reg, .. } => 1 << reg,
+         Op::Imm { reg, .. }
+         | Op::Addr { reg, .. }
+         | Op::Load { reg, .. }
+         | Op::LoadIndexed { reg, .. } => 1 << reg,
          Op::Move { dst, .. } => 1 << dst,
          Op::LoadPair { regs, .. } => 1 << regs[0] | 1 << regs[1],
          Op::Offset { reg, .. } if reg != SP => 1 << reg,
@@ -117,7 +120,6 @@ pub fn decode(image: &Image<'_>, code: &[u8], start: usize) -> Vec<Step> {
       });
       index += if wide { 2 } else { 1 };
    }
-   steps
 }
 
 /// The registers a 16-bit instruction writes outside its [`Op`]: arithmetic,
@@ -262,6 +264,21 @@ fn narrow_op(
          Op::Global {
             target: target as usize,
             store:  false,
+         }
+      },
+      // `ldr`, `ldrh`, `ldrb`, `ldrsb` and `ldrsh` of `[rn, rm]`.
+      _ if hw & 0xF000 == 0x5000 && hw & 0xE00 >= 0x600 => {
+         Op::LoadIndexed {
+            reg:    low3(0),
+            base:   low3(3),
+            index:  low3(6),
+            scale:  1,
+            offset: 0,
+            size:   match hw & 0xE00 {
+               0x800 => 4,
+               0xA00 | 0xE00 => 2,
+               _ => 1,
+            },
          }
       },
       _ if hw & 0xF800 == 0x6800 => load(4, 4),

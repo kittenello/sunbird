@@ -38,11 +38,11 @@ pub const DISCORD_UPDATE_APK: &str = "discord-update.apk";
 
 /// Named as `loader_crcs` lists it, without the `plugins/` prefix.
 const LOADER_ASSET: &str = if cfg!(target_arch = "x86_64") {
-   "libphoenix-x86_64.so"
+   "libphoenix-android-x86_64.so"
 } else if cfg!(target_arch = "arm") {
-   "libphoenix-armv7.so"
+   "libphoenix-android-armv7.so"
 } else {
-   "libphoenix-arm64.so"
+   "libphoenix-android-arm64.so"
 };
 const ELF: &[u8] = b"\x7fELF";
 

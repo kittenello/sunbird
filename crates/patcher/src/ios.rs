@@ -1,6 +1,6 @@
 //! Patches a decrypted iOS IPA so Phoenix opens without the client-access
-//! gate and loads the plugin runtime, the build the site hands the user to
-//! sideload.
+//! gate or a build expiry and loads the plugin runtime, the build the site
+//! hands the user to sideload.
 
 use std::{
    borrow::Cow,
@@ -20,7 +20,9 @@ use phoenix_sigs::{
 };
 
 use crate::{
+   Bundled,
    Error,
+   icon_aliases,
    zip::{
       self,
       Entry,
@@ -31,6 +33,8 @@ use crate::{
 
 /// `mov w0, #1; ret`, which makes an evaluator report access.
 const RETURN_TRUE: [u8; 8] = [0x20, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6];
+/// `str wzr, [x8]; ret`, which makes the expiry check report a valid build.
+const RETURN_VALID: [u8; 8] = [0x1F, 0x01, 0x00, 0xB9, 0xC0, 0x03, 0x5F, 0xD6];
 
 /// The Mach-O inside the framework, by the suffix of its archive path.
 const FRAMEWORK: &str = "PhoenixFatClient.framework/PhoenixFatClient";
@@ -56,16 +60,21 @@ enum Target {
    Framework,
    Bundle,
    Executable,
+   /// Absent from builds that predate it, so not required.
+   Aliases,
 }
 
 impl Target {
-   const ALL: [Self; 3] = [Self::Framework, Self::Bundle, Self::Executable];
+   const REQUIRED: [Self; 3] = [Self::Framework, Self::Bundle, Self::Executable];
 
    fn of(name: &str) -> Option<Self> {
       match name {
          JS_BUNDLE => Some(Self::Bundle),
          EXECUTABLE => Some(Self::Executable),
          _ if name.contains("/Frameworks/") && name.ends_with(FRAMEWORK) => Some(Self::Framework),
+         _ if name.contains("/Frameworks/") && name.ends_with(icon_aliases::IOS_PATH) => {
+            Some(Self::Aliases)
+         },
          _ => None,
       }
    }
@@ -75,6 +84,7 @@ impl Target {
          Self::Framework => FRAMEWORK,
          Self::Bundle => JS_BUNDLE,
          Self::Executable => EXECUTABLE,
+         Self::Aliases => icon_aliases::IOS_PATH,
       }
    }
 }
@@ -88,12 +98,12 @@ impl Target {
 pub fn build_patched_ipa<'a, S: Source + ?Sized>(
    ipa: &S,
    loader: &'a [u8],
-   plugins: &BTreeMap<String, String>,
+   plugins: &BTreeMap<String, Bundled>,
    mut emit: impl FnMut(Part<'a>) -> Result<(), Error>,
 ) -> Result<(), Error> {
    let records = zip::read_from(ipa)?;
    let added = [LOADER, PLUGIN_BUNDLE].map(|name| format!("{FRAMEWORKS}{name}"));
-   for target in Target::ALL {
+   for target in Target::REQUIRED {
       if !records
          .iter()
          .any(|record| Target::of(&record.name) == Some(target))
@@ -104,6 +114,16 @@ pub fn build_patched_ipa<'a, S: Source + ?Sized>(
          )));
       }
    }
+
+   let shared = records
+      .iter()
+      .find(|record| {
+         record.name.contains("/Frameworks/") && record.name.ends_with(icon_aliases::IOS_SHARED)
+      })
+      .map(|record| record.contents(ipa))
+      .transpose()?
+      .unwrap_or_default();
+   let shared = String::from_utf8_lossy(&shared);
 
    let mut writer = Writer::default();
    for record in records
@@ -124,11 +144,16 @@ pub fn build_patched_ipa<'a, S: Source + ?Sized>(
       };
       let mut data = record.contents(ipa)?;
       match target {
-         Target::Framework => {
-            open_access_gate(&record.name, &mut data)?;
-         },
+         Target::Framework => patch_framework(&record.name, &mut data)?,
          Target::Bundle => offer_switch(&mut data),
          Target::Executable => load_weak(&record.name, &mut data, LOADER_PATH)?,
+         Target::Aliases => {
+            if let Some(restored) =
+               icon_aliases::restore(&data, icon_aliases::Format::Ios { shared: &shared })
+            {
+               data = restored;
+            }
+         },
       }
       stored(
          &mut writer,
@@ -137,8 +162,7 @@ pub fn build_patched_ipa<'a, S: Source + ?Sized>(
       )?;
    }
 
-   let bundle =
-      serde_json::to_vec(plugins).map_err(|err| Error::Host(format!("plugin bundle: {err}")))?;
+   let bundle = crate::bundle(plugins)?;
    let [loader_name, bundle_name] = added;
    stored(&mut writer, Entry::stored(loader_name, loader)?, &mut emit)?;
    stored(&mut writer, Entry::stored(bundle_name, bundle)?, &mut emit)?;
@@ -260,29 +284,36 @@ fn offer_switch(data: &mut [u8]) {
    );
 }
 
-/// Makes both `ClientAccessGate` evaluators return true in a thin arm64
-/// `PhoenixFatClient`, returning their link addresses. Both are patched because
-/// they share a lock and patching one crashes the client.
-pub fn open_access_gate(path: &str, data: &mut [u8]) -> Result<[usize; 2], Error> {
-   let (gates, offsets) = {
+/// Makes both `ClientAccessGate` evaluators return true and the build expiry
+/// check report a valid build in a thin arm64 `PhoenixFatClient`. Both
+/// evaluators are patched because they share a lock and patching one crashes
+/// the client. A canary build otherwise disconnects and shows "Build expired"
+/// 14 days after it was built.
+fn patch_framework(path: &str, data: &mut [u8]) -> Result<(), Error> {
+   let writes = {
       let file = MachOFile::parse(path, data).map_err(Error::Elf)?;
       let ix = Index::new(&file.image, Isa::Aarch64);
       let gates = locate::mobile::access_gate(&ix).map_err(Error::Host)?;
-      let offset = |vaddr: usize| {
-         file.file_offset(vaddr).ok_or_else(|| {
-            Error::Host(format!(
-               "{path}: access gate {vaddr:#x} has no file backing"
-            ))
-         })
-      };
-      (gates, [offset(gates[0])?, offset(gates[1])?])
+      let expiry = locate::mobile::build_expiry(&ix).map_err(Error::Host)?;
+      [
+         ("access gate", gates[0], RETURN_TRUE),
+         ("access gate", gates[1], RETURN_TRUE),
+         ("build expiry", expiry, RETURN_VALID),
+      ]
+      .map(|(what, vaddr, code)| {
+         file
+            .file_offset(vaddr)
+            .map(|at| (what, at, code))
+            .ok_or_else(|| Error::Host(format!("{path}: {what} {vaddr:#x} has no file backing")))
+      })
    };
 
-   for at in offsets {
+   for write in writes {
+      let (what, at, code) = write?;
       data
-         .get_mut(at..at + RETURN_TRUE.len())
-         .ok_or_else(|| Error::Host(format!("{path}: access gate at {at:#x} runs past the file")))?
-         .copy_from_slice(&RETURN_TRUE);
+         .get_mut(at..at + code.len())
+         .ok_or_else(|| Error::Host(format!("{path}: {what} at {at:#x} runs past the file")))?
+         .copy_from_slice(&code);
    }
-   Ok(gates)
+   Ok(())
 }

@@ -73,14 +73,20 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
          .collect()
    };
    let enabled = plugins.iter().filter(|plugin| plugin.state.is_on()).count();
-   updates_section()
-      .into_iter()
+   let actions = section("", vec![
+      button_row(
+         "Check for updates",
+         ICON_RELOAD,
+         Some(Press::CheckUpdates),
+         true,
+      ),
+      button_row("Install plugin", ICON_FILE, Some(Press::OpenInstall), true),
+      button_row("Console", ICON_CONSOLE, Some(Press::OpenConsole), true),
+   ]);
+   std::iter::once(actions)
+      .chain(updates_section())
       .chain([
          section("Plugins", rows),
-         section("", vec![
-            button_row("Install plugin", ICON_FILE, Some(Press::OpenInstall), true),
-            button_row("Console", ICON_CONSOLE, Some(Press::OpenConsole), true),
-         ]),
          debug_section(),
          section("About", vec![
             value_row("Version", phoenix_runtime::update::VERSION),
@@ -311,7 +317,11 @@ fn debug_section() -> Tree {
       switch_row(
          None,
          "Staff unlock",
-         Some("Grant the staff flag to unlock Discord experiments"),
+         Some(if cfg!(target_os = "ios") {
+            "Unlock Discord's staff settings and developer tools; relaunch Discord to apply"
+         } else {
+            "Grant the staff flag to unlock Discord experiments"
+         }),
          phoenix_runtime::staff_enabled(),
          Press::ToggleStaff,
          Press::ToggleStaff,

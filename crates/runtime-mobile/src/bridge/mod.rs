@@ -107,10 +107,15 @@ pub fn haptics_disabled() -> bool {
 
 /// Suppresses haptic feedback until [`enable_haptics`] or [`forget_haptics`].
 pub fn disable_haptics(plugin: String) -> u64 {
-   static NEXT: AtomicU64 = AtomicU64::new(1);
-   let handle = NEXT.fetch_add(1, Ordering::Relaxed);
+   let handle = next_handle();
    haptics_locks(|locks| locks.push((handle, plugin)));
    handle
+}
+
+/// A fresh handle for a hold, unique across every kind of hold.
+pub fn next_handle() -> u64 {
+   static NEXT: AtomicU64 = AtomicU64::new(1);
+   NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Releases one [`disable_haptics`] handle.

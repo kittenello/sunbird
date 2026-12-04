@@ -16,6 +16,7 @@ use std::{
 pub mod arm64;
 pub mod image;
 pub mod pattern;
+pub mod sorted;
 // macOS builds it on arm64 too, so sigscan reads x86 Desktop builds there and
 // the desktop runtime compiles; its locators are not run on arm64 code.
 #[cfg(any(
@@ -35,13 +36,19 @@ pub mod x86;
 pub type Inline = shadowhook::ShadowHook;
 
 /// A function `observe` redirects through its stub, on x86-64 or arm64.
-#[cfg(any(x86_desktop, all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(
+   x86_desktop,
+   all(any(target_os = "macos", windows), target_arch = "aarch64")
+))]
 pub struct Observed {
    addr: usize,
    hook: Inline,
 }
 
-#[cfg(any(x86_desktop, all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(
+   x86_desktop,
+   all(any(target_os = "macos", windows), target_arch = "aarch64")
+))]
 impl Observed {
    #[must_use]
    pub const fn addr(&self) -> usize {

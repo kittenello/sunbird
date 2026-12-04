@@ -15,7 +15,7 @@ A client modification and plugin platform for Discord Phoenix.
 
 Sunbird is a client modification for Discord Phoenix, Discord's native Rust client. If you know Vencord or BetterDiscord, it is the same idea for Phoenix: plugins, quality-of-life changes, custom UI, and themes, managed from settings inside the client. Underneath is a sandboxed TypeScript runtime with its own typed plugin API.
 
-Sunbird runs on Android, iOS, Windows, Linux, and macOS (Apple silicon). No root or Xposed is needed, and on desktop Discord's own files stay untouched, so a Discord update does not undo the mod.
+Sunbird runs on Android, iOS, Windows, Linux, and macOS. No root or Xposed is needed, and on desktop Discord's own files stay untouched, so a Discord update does not undo the mod.
 
 Phoenix is still an unreleased alpha, so today's installers also deal with its access gate and fast-changing builds. That is pre-release plumbing around the mod, not the point of Sunbird. Alpha bugs and missing Phoenix features are not Sunbird bugs, and they are not worth reporting to Discord.
 
@@ -25,14 +25,14 @@ Open [sunbird.tools](https://sunbird.tools/) and pick your platform. The install
 
 - **Android (9+, arm64 and armv7):** the site builds a ready-to-install Sunbird APK in your browser, either as `com.discord` or side by side as `com.discord.phoenix`, with the plugins you pick (and, if you want them, custom plugins or a Frida gadget).
 - **iOS:** the site prepares a Sunbird IPA from a decrypted Discord IPA in your browser, ready to sideload with a tool such as AltStore or Sideloadly.
-- **Windows (x86-64):** run `SunbirdSetup.exe` from the site. It installs the Sunbird launcher, which starts Discord with the mod loaded and updates itself on every launch. It also adds a no-plugin fallback shortcut for Discord builds Sunbird has not caught up with yet.
+- **Windows 10 or newer (x86-64):** run `SunbirdSetup.exe` from the site. It installs the Sunbird launcher to `%LOCALAPPDATA%\Sunbird`, which starts Discord with the mod loaded, updates itself on every launch, and checks that what it downloads is really a Sunbird launcher or loader, so a captive-portal page or a half-finished download is thrown away instead of installed. It also adds a no-plugin fallback shortcut for Discord builds Sunbird has not caught up with yet. Downloads use Windows' own HTTP stack, so the system proxy and certificate store apply; SmartScreen may ask about a new download, where "More info" then "Run anyway" installs it.
 - **Linux (x86-64, and arm64 in progress):** run the command below. It installs the Sunbird launcher and app menu entry, plus the same no-plugin fallback, and picks the loader that matches Discord's own architecture.
 
   ```sh
   curl -fsSL https://assets.sunbird.tools/plugins/sunbird-linux.sh | sh
   ```
 
-- **macOS (Apple silicon):** run the command below. It installs a separate Sunbird app that starts a re-signed copy of Discord Phoenix with the mod loaded, keeps the copy and loader up to date, and leaves Discord's own app untouched. The copy may ask you to sign in once.
+- **macOS:** run the command below. It installs a separate Sunbird app that starts a re-signed copy of Discord Phoenix with the mod loaded, keeps the copy and loader up to date, and leaves Discord's own app untouched. The copy may ask you to sign in once. If banners or Dock badges are missing, open **System Settings → Notifications**, select **Discord Phoenix** (or **Sunbird** if listed), and turn on **Allow Notifications** and **Badge application icon**.
 
   ```sh
   curl -fsSL https://assets.sunbird.tools/plugins/sunbird-macos.sh | sh
@@ -40,7 +40,7 @@ Open [sunbird.tools](https://sunbird.tools/) and pick your platform. The install
 
 After installing, open Discord through Sunbird and go to Settings → Sunbird. There you can toggle plugins, change their settings, install plugins from a URL or a file, edit their code, and open the JavaScript console. On desktop, `Ctrl+Shift+I` opens DevTools (`Cmd+Shift+I` on macOS).
 
-Like other client mods, Sunbird hooks client internals, and Phoenix is moving quickly while it is in alpha. If a new Discord build misbehaves, turn plugins off. On Windows and Linux, the no-plugin fallback starts Phoenix without the runtime until Sunbird catches up.
+Like other client mods, Sunbird hooks client internals, and Phoenix is moving quickly while it is in alpha. If a new Discord build misbehaves, turn plugins off. On Windows and Linux, the no-plugin fallback starts Phoenix without the runtime until Sunbird catches up. When a Discord update gets ahead of Sunbird, the next start names the patch that failed and offers to download the matching build; if no build for that update exists yet, the fallback shortcut keeps Discord usable in the meantime.
 
 Desktop launchers check for a newer loader before they start Discord, and plugin updates are handled in Settings. To remove Sunbird on Windows, run `%LOCALAPPDATA%\Sunbird\sunbird.exe --uninstall`. On Linux or macOS, run the install command for your platform with `sh -s -- --uninstall` at the end. On mobile, remove the Sunbird app as you would any other app.
 
@@ -63,15 +63,19 @@ The bundled plugins live in [`plugins/`](plugins/). CI bundles them with esbuild
 | [`dearrow`](plugins/dearrow) | Replaces YouTube titles and thumbnails in embeds using DeArrow |
 | [`fakenitro`](plugins/fakenitro) | Sends custom and animated emojis as links, and renders fake emojis, stickers, and GIFs as real ones |
 | [`fix-embeds`](plugins/fix-embeds) | Rewrites X/Twitter, Instagram, TikTok, and custom links for working embeds |
+| [`keyword-notify`](plugins/keyword-notify) | Notifies you when someone says one of your keywords or regexes in the servers you pick |
 | [`message-latency`](plugins/message-latency) | Flags messages with high send latency |
 | [`message-logger`](plugins/message-logger) | Keeps deleted messages and edit history |
 | [`no-reply-mention`](plugins/no-reply-mention) | Stops your replies from pinging the person you reply to |
+| [`quick-delete`](plugins/quick-delete) | Adds a message action that deletes your message without asking to confirm |
 | [`silent-message-toggle`](plugins/silent-message-toggle) | Sends messages without notifying anyone, always or when they start with a prefix |
 | [`silent-typing`](plugins/silent-typing) | Prevents Discord from sending typing indicators |
 | [`spoiler-mode`](plugins/spoiler-mode) | Adds a toggle to automatically spoiler everything you send |
 | [`text-replace`](plugins/text-replace) | Rewrites your outgoing messages by find and replace rules |
 | [`translate`](plugins/translate) | Translates messages from the message menu, or every message in selected channels, using Kagi or Google |
+| [`unsuppress-embeds`](plugins/unsuppress-embeds) | Suppresses or unsuppresses embeds on messages from the message menu |
 | [`view-raw`](plugins/view-raw) | Opens a message's raw text and JSON in a viewer |
+| [`voice-download`](plugins/voice-download) | Opens a voice message's audio in your browser to save it, or copies its link |
 
 **People and servers**
 
@@ -83,6 +87,7 @@ The bundled plugins live in [`plugins/`](plugins/). CI bundles them with esbuild
 | [`platform-indicators`](plugins/platform-indicators) | Shows which devices people are online from: desktop, mobile, web or console |
 | [`read-all`](plugins/read-all) | Adds a button under Home in the server list that marks every server as read (Desktop) |
 | [`reviewdb`](plugins/reviewdb) | Adds a ReviewDB tab to user profiles |
+| [`server-list-indicators`](plugins/server-list-indicators) | Shows online friend and server counts under Home in the desktop server list |
 | [`show-timeout-duration`](plugins/show-timeout-duration) | Shows remaining timeout duration beside usernames |
 | [`view-icons`](plugins/view-icons) | Lets you copy and save avatars opened in the media viewer (Desktop) |
 
@@ -90,13 +95,16 @@ The bundled plugins live in [`plugins/`](plugins/). CI bundles them with esbuild
 
 | Plugin | What it does |
 |---|---|
+| [`always-expand-roles`](plugins/always-expand-roles) | Always expands the role list in profile popouts (Desktop) |
 | [`collapse-channels`](plugins/collapse-channels) | Collapses the channel list to the server rail and brings it back, from a header button or a shortcut |
 | [`desktop-themes`](plugins/desktop-themes) | Live `.theme.css` themes on Desktop Phoenix |
 | [`hide-composer-buttons`](plugins/hide-composer-buttons) | Hides extra buttons in the message bar (Gift, Voice Message, etc.) |
+| [`no-accidental-calls`](plugins/no-accidental-calls) | Hides the call buttons at the top of a DM, so a stray tap can't ring someone |
 | [`no-blocked-messages`](plugins/no-blocked-messages) | Hides messages from blocked (and optionally ignored) users completely |
 | [`no-haptics`](plugins/no-haptics) | Disables haptic feedback and vibration across the app |
 | [`no-pending-count`](plugins/no-pending-count) | Hides the badge counts of incoming friend requests and message requests (Desktop) |
 | [`no-profile-themes`](plugins/no-profile-themes) | Strips profile themes, effects, avatar decorations, and name styles |
+| [`scroll-speed-fix`](plugins/scroll-speed-fix) | Fixes slow mouse wheel scrolling in messages and DMs when Discord is zoomed in (Linux desktop) |
 | [`taptap`](plugins/taptap) | Double-tap a message to reply, or your own to edit |
 
 </details>
@@ -206,7 +214,7 @@ A few notes from the type file are worth knowing before you start:
 
 ## How it works
 
-- **Loader:** [`crates/loader`](crates/loader) builds the native library that starts Sunbird inside Discord: `libplm.so` in the Android APK through a renamed `DT_NEEDED`, a dylib in the iOS app, `phoenix.dll` from the Windows launcher, `libphoenix.so` through `LD_PRELOAD` on Linux, and `libphoenix.dylib` through `DYLD_INSERT_LIBRARIES` in the signed macOS copy.
+- **Loader:** [`crates/loader`](crates/loader) builds the native library that starts Sunbird inside Discord: `libplm.so` in the Android APK through a renamed `DT_NEEDED`, a dylib in the iOS app, `phoenix.dll` loaded into the suspended Discord process by the Windows launcher, `libphoenix.so` through `LD_PRELOAD` on Linux, and `libphoenix.dylib` through `DYLD_INSERT_LIBRARIES` in the signed macOS copy.
 - **Runtime:** [`crates/runtime`](crates/runtime) starts QuickJS, gives each plugin its permission-scoped `phoenix` object, and evaluates the bundled and installed plugin files. The mobile and desktop runtime crates provide the platform settings, UI, and transport pieces behind that API.
 - **Hooks:** gateway events are hooked by walking Phoenix's event registry by name and swapping handler pointers. On mobile, Sunbird works through Phoenix's UI-op bridge, with [sunhook](https://github.com/sunbird-tools/sunhook) inline hooks on Android and vtable swaps on iOS. On desktop it hooks GPUI builders, `libdiscord/crates/http` vtables, and native settings directly.
 - **Pre-release builds:** Phoenix is currently gated and changes often. Sunbird finds the gate and its other targets from strings and code shape rather than fixed offsets, patches the gate in current builds, and ships no-plugin desktop fallbacks for builds it has not caught up with yet.
@@ -226,7 +234,7 @@ Most people only need the site above. To build Sunbird itself, start with the la
 | `crates/runtime` | The shared QuickJS plugin runtime and the `phoenix` API. |
 | `crates/runtime-mobile` | Android and iOS: the UI-op bridge, Settings pages, and UI patches. |
 | `crates/runtime-desktop` | Desktop: GPUI hooks, HTTP transport hooks, Sunbird pages in User Settings, and the tray. |
-| `crates/inject` | The Windows launcher (`sunbird-windows-x86_64.exe`). |
+| `crates/inject` | The Windows launcher (`sunbird-windows-x86_64.exe` and `sunbird-windows-aarch64.exe`). |
 | `crates/hook`, `crates/sigs`, `crates/sigscan` | Native hooking, build-independent binary locators, and the `sigscan` CLI. |
 | `crates/ui-mobile`, `crates/wire` | Mobile UI-op and bridge frame codecs. |
 | `crates/ui-desktop` | Desktop host primitives: clipboard, URLs, notifications, tray, and GPUI surface hooks. |
@@ -243,6 +251,11 @@ Most people only need the site above. To build Sunbird itself, start with the la
 <details>
 <summary>Build commands</summary>
 
+On Linux and Apple silicon macOS, `nix build` builds the patcher CLI by default.
+Use `nix run .#patcher` or `nix run .#sigscan` to run either CLI.
+`nix build .#patcher-web` puts the browser patcher in `result/pkg/`.
+`nix build .#plugins` puts the public plugin bundles and their index in `result/plugins/`.
+
 - **Android (Linux with Nix):**
 
   ```sh
@@ -253,7 +266,7 @@ Most people only need the site above. To build Sunbird itself, start with the la
   Pass `config.armeabi_v7a.apk` instead of the arm64 split for a 32-bit phone. This builds the loader and the patcher, bundles the plugins, patches the splits, and installs them with `adb`.
 
 - **Android (Windows):** `.\scripts\dev.ps1` (needs `cargo-ndk`, the Android SDK and NDK, and a JDK).
-- **Windows desktop:** `.\scripts\dev.ps1 -Desktop` for the dev loop, or `cargo build --release -p phoenix-loader -p phoenix-inject` for `phoenix.dll` and the launcher.
+- **Windows desktop:** `.\scripts\dev.ps1 -Desktop` for the dev loop, or `cargo build --release -p phoenix-loader -p phoenix-inject` for `phoenix.dll` and the launcher. CI lints and tests the desktop crates on `windows-latest` (x86-64, MSVC) on every pull request, and builds both binaries with `-C target-feature=+crt-static`.
 - **Linux desktop:** `cargo build --release -p phoenix-loader` (`target/release/libphoenix.so`).
 - **macOS desktop:** `cargo build --release -p phoenix-loader` (`target/release/libphoenix.dylib`).
 - **iOS:** built on macOS with Xcode for `aarch64-apple-ios` (see [`.github/workflows/ios.yml`](.github/workflows/ios.yml)).

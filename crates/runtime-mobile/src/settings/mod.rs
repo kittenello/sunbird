@@ -102,6 +102,9 @@ enum Press {
    Setting(usize, usize),
    /// Option `option` of a plugin's select setting.
    Choose(usize, usize, usize),
+   /// Asks the site for Sunbird and plugin updates, and on Android for a
+   /// newer Discord.
+   CheckUpdates,
    /// Apply the pending update in-app (OTA plugins / APK self-updater).
    ApplyUpdate,
    /// The site, to get the update [`crate::update`] found.

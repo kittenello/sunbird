@@ -23,7 +23,11 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_sigs::locate::channel;
+use phoenix_sigs::locate::{
+   CodePatch,
+   apply_all,
+   channel::HandleGate,
+};
 
 /// `f32 width(&RootModel, &App)`, and `column`'s same signature.
 type WidthFn = unsafe extern "C" fn(*const c_void, *const c_void) -> f32;
@@ -44,6 +48,8 @@ static COLUMN: OnceLock<WidthFn> = OnceLock::new();
 static PUBLISH: OnceLock<PublishFn> = OnceLock::new();
 static RAIL: OnceLock<RailFn> = OnceLock::new();
 static COVERED: OnceLock<CoveredFn> = OnceLock::new();
+/// The flag load to rewrite on builds that inline the gate into the render.
+static FLAG: OnceLock<CodePatch> = OnceLock::new();
 /// Whether every function was hooked, so collapsing can take effect.
 static READY: AtomicBool = AtomicBool::new(false);
 /// Plugins holding the sidebar collapsed.
@@ -58,14 +64,13 @@ thread_local! {
 /// Hooks the width getter, its two layout callers and the handle's gate from
 /// [`crate::prepare`], before Discord's threads run.
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found =
-      match crate::located::get("channel::channel_sidebar", || channel::channel_sidebar(ix)) {
-         Ok(found) => found,
-         Err(err) => {
-            log::warn!("channel sidebar: {err}, it stays");
-            return;
-         },
-      };
+   let found = match crate::located::CHANNEL_SIDEBAR.get(ix) {
+      Ok(found) => found,
+      Err(err) => {
+         log::warn!("channel sidebar: {err}, it stays");
+         return;
+      },
+   };
    // SAFETY: `rail` is a small function taking no arguments and returning an
    // `f32`, which the locator checked by the column width calling it alone.
    let _ = RAIL.set(unsafe { std::mem::transmute::<usize, RailFn>(found.rail) });
@@ -87,13 +92,43 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          found.publish,
          publish_detour as *const () as usize,
       )
-      && hook(
-         image,
-         &COVERED,
-         found.covered,
-         covered_detour as *const () as usize,
-      );
+      && match found.gate {
+         HandleGate::Call { covered, site } => hook_covered(image, covered, site),
+         HandleGate::Field(patch) => FLAG.set(patch).is_ok(),
+      };
    READY.store(hooked, Ordering::Release);
+}
+
+/// Hooks the gate's call in `Workspace::render`, since build 2383 also calls
+/// the gate elsewhere. arm64 has no call-site hooks and hooks the gate, which
+/// its locator checked has no other caller.
+#[cfg(arm64_desktop)]
+fn hook_covered(image: &Image<'static>, covered: usize, _site: usize) -> bool {
+   hook(
+      image,
+      &COVERED,
+      covered,
+      covered_detour as *const () as usize,
+   )
+}
+
+#[cfg(not(arm64_desktop))]
+fn hook_covered(image: &Image<'static>, _covered: usize, site: usize) -> bool {
+   // SAFETY: runs from `prepare` before Discord's threads; the detour takes the
+   // gate's exact arguments and calls it through `COVERED`.
+   match unsafe { image.hook_call(site, &[], covered_detour as *const () as usize) } {
+      Ok(original) => {
+         // SAFETY: the call's original target is the gate, of `CoveredFn`'s
+         // signature.
+         let _ = COVERED.set(unsafe { std::mem::transmute::<usize, CoveredFn>(original) });
+         log::info!("channel sidebar: hooked the handle's gate call @ {site:#x}");
+         true
+      },
+      Err(err) => {
+         log::warn!("channel sidebar: handle gate call @ {site:#x}: {err}");
+         false
+      },
+   }
 }
 
 /// Points `column`'s call of the width getter at [`column_width_detour`].
@@ -140,6 +175,14 @@ pub fn collapse(hold: bool) -> bool {
    };
    let collapsed = *holders > 0;
    let changed = COLLAPSED.swap(collapsed, Ordering::AcqRel) != collapsed;
+   if changed && let (Some(patch), Some(state)) = (FLAG.get(), phoenix_runtime::state()) {
+      // SAFETY: the patch is one aligned arm64 instruction, so a thread at the
+      // load runs the old or the new one whole, and both leave a bool.
+      let written = unsafe { apply_all(&state.image, std::slice::from_ref(patch), collapsed) };
+      if let Err(err) = written {
+         log::error!("channel sidebar: handle flag: {err}");
+      }
+   }
    drop(holders);
    if changed {
       crate::accessories::invalidate_discord_windows();

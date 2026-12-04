@@ -48,6 +48,8 @@ use crate::{
 pub enum BannerAction {
    None,
    ApplyUpdate,
+   /// Opens the site, where iOS users patch a new IPA.
+   OpenSite,
    /// Opens Settings on the Discord update page.
    OpenDiscordUpdate,
    JsCallback,
@@ -493,6 +495,11 @@ pub fn pressed(id: u32) -> Vec<Op> {
       BannerAction::None => {},
       BannerAction::ApplyUpdate => {
          phoenix_runtime::update::apply();
+      },
+      BannerAction::OpenSite => {
+         if let Err(err) = crate::picker::open(phoenix_runtime::update::SITE) {
+            log::error!("opening {}: {err}", phoenix_runtime::update::SITE);
+         }
       },
       BannerAction::OpenDiscordUpdate => {
          #[cfg(target_os = "android")]

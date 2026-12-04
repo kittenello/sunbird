@@ -28,85 +28,31 @@ use crate::{
    },
    permissions::{
       Links,
+      Permission,
       Permissions,
    },
 };
 
 impl Engine {
-   /// Runs matching `phoenix.discord.onRequest` hooks on an outgoing Discord
-   /// API request.
-   #[must_use]
+   /// Runs matching `phoenix.discord.onRequest` hooks (sync or async) on an
+   /// outgoing Discord API request, settling their action on `verdict`.
    pub fn intercept_request(
       &self,
       matched: &[u64],
       method: &str,
       path: &str,
       body: &[u8],
-   ) -> discord::RequestAction {
-      self.with(|ctx| {
-         let Some(registry) = ctx.userdata::<Registry<'_>>() else {
-            return discord::RequestAction::Pass;
-         };
-         let hooks = {
-            let map = registry.request_hooks.borrow();
-            matched
-               .iter()
-               .filter_map(|id| {
-                  let (plugin, function) = map.get(id)?;
-                  Some((plugin.clone(), function.clone()))
-               })
-               .collect::<Vec<_>>()
-         };
-         drop(registry);
-         if hooks.is_empty() {
-            return discord::RequestAction::Pass;
-         }
-         let mut current_body = String::from_utf8_lossy(body).into_owned();
-         let mut changed = false;
-         for (plugin, function) in hooks {
-            restart_budget(&ctx);
-            let Ok(req) = Object::new(ctx.clone()) else {
-               break;
-            };
-            let _ = req.set("method", method);
-            let _ = req.set("path", path);
-            let _ = req.set("body", current_body.as_str());
-            let json_source = current_body.clone();
-            if let Ok(json_fn) = json_parser_fn(&ctx, json_source) {
-               let _ = req.set("json", json_fn);
-            }
-            match function.call::<_, Value<'_>>((req,)).catch(&ctx) {
-               Ok(result) if result.as_bool() == Some(false) => {
-                  return discord::RequestAction::Drop;
-               },
-               Ok(ref result) if let Some(obj) = result.as_object() => {
-                  if let Ok(new_body) = obj.get::<_, Value<'_>>("body")
-                     && !new_body.is_undefined()
-                     && !new_body.is_null()
-                  {
-                     if let Some(text) = new_body.as_string() {
-                        if let Ok(text) = text.to_string() {
-                           current_body = text;
-                           changed = true;
-                        }
-                     } else if let Ok(Some(json)) = ctx.json_stringify(new_body)
-                        && let Ok(text) = json.to_string()
-                     {
-                        current_body = text;
-                        changed = true;
-                     }
-                  }
-               },
-               Ok(_) => {},
-               Err(err) => log::error!("[{plugin}] onRequest: {err}"),
-            }
-         }
-         if changed {
-            discord::RequestAction::Replace(current_body.into_bytes())
-         } else {
-            discord::RequestAction::Pass
-         }
-      })
+      verdict: &Arc<discord::Verdict>,
+   ) {
+      let chain = RequestChain {
+         remaining: matched.to_vec(),
+         method:    method.to_owned(),
+         path:      path.to_owned(),
+         body:      body.to_vec(),
+         changed:   false,
+         verdict:   Arc::clone(verdict),
+      };
+      self.with(|ctx| run_request_chain(&ctx, chain));
    }
 
    /// Runs matching `phoenix.discord.onResponse` hooks (sync or async) on an
@@ -177,6 +123,109 @@ fn extract_hook_status(value: &Value<'_>) -> Option<i32> {
    (100..=599).contains(&status).then_some(status)
 }
 
+/// What the rest of a request chain needs. Dropping it settles the body as
+/// the hooks so far left it.
+struct RequestChain {
+   remaining: Vec<u64>,
+   method:    String,
+   path:      String,
+   body:      Vec<u8>,
+   changed:   bool,
+   verdict:   Arc<discord::Verdict>,
+}
+
+impl Drop for RequestChain {
+   fn drop(&mut self) {
+      self.verdict.settle(if self.changed {
+         discord::RequestAction::Replace(std::mem::take(&mut self.body))
+      } else {
+         discord::RequestAction::Pass
+      });
+   }
+}
+
+impl RequestChain {
+   /// Applies one hook's result, and returns `false` when it dropped the
+   /// request.
+   fn apply<'js>(&mut self, ctx: &Ctx<'js>, result: &Value<'js>) -> bool {
+      if result.as_bool() == Some(false) {
+         self.verdict.settle(discord::RequestAction::Drop);
+         return false;
+      }
+      if let Some(body) = extract_hook_body(ctx, result) {
+         self.body = body;
+         self.changed = true;
+      }
+      true
+   }
+}
+
+/// Chains matching `onRequest` hooks like [`run_response_chain`].
+fn run_request_chain<'js>(ctx: &Ctx<'js>, mut chain: RequestChain) {
+   while !chain.remaining.is_empty() {
+      let hook_id = chain.remaining.remove(0);
+      let hook = ctx.userdata::<Registry<'js>>().and_then(|registry| {
+         let map = registry.request_hooks.borrow();
+         let (plugin, function) = map.get(&hook_id)?;
+         Some((plugin.clone(), function.clone()))
+      });
+      let Some((plugin, function)) = hook else {
+         continue;
+      };
+      let body_str = String::from_utf8_lossy(&chain.body).into_owned();
+      let Ok(req) = Object::new(ctx.clone()) else {
+         break;
+      };
+      let _ = req.set("method", chain.method.as_str());
+      let _ = req.set("path", chain.path.as_str());
+      let _ = req.set("body", body_str.as_str());
+      if let Ok(json_fn) = json_parser_fn(ctx, body_str) {
+         let _ = req.set("json", json_fn);
+      }
+      restart_budget(ctx);
+      let result = match function.call::<_, Value<'js>>((req,)).catch(ctx) {
+         Ok(result) => result,
+         Err(err) => {
+            log::error!("[{plugin}] onRequest: {err}");
+            continue;
+         },
+      };
+      let Some(promise) = result.as_promise() else {
+         if !chain.apply(ctx, &result) {
+            return;
+         }
+         continue;
+      };
+
+      let shared = Arc::new(Mutex::new(Some(chain)));
+      let ok_shared = Arc::clone(&shared);
+      let ok = Function::new(ctx.clone(), move |value: Value<'_>| {
+         if let Some(mut rest) = take_pending(&ok_shared)
+            && rest.apply(value.ctx(), &value)
+         {
+            run_request_chain(value.ctx(), rest);
+         }
+      });
+      let err_shared = Arc::clone(&shared);
+      let err_plugin = plugin.clone();
+      let err_fn = Function::new(ctx.clone(), move |reason: Value<'_>| {
+         log::error!("[{err_plugin}] onRequest: {reason:?}");
+         if let Some(rest) = take_pending(&err_shared) {
+            run_request_chain(reason.ctx(), rest);
+         }
+      });
+      let attach = (|| -> rquickjs::Result<()> {
+         let then = promise.then()?;
+         then.call::<_, ()>((rquickjs::function::This(promise.clone()), ok?, err_fn?))
+      })();
+      if let Err(err) = attach.catch(ctx) {
+         log::error!("[{plugin}] onRequest promise: {err}");
+         drop(take_pending(&shared));
+      }
+      return;
+   }
+}
+
 /// What the rest of a response chain needs. A promise's fulfil and reject
 /// handlers share one, and whichever runs first takes it.
 struct Pending {
@@ -188,7 +237,7 @@ struct Pending {
    done:      Sender<(i32, Vec<u8>)>,
 }
 
-fn take_pending(shared: &Mutex<Option<Pending>>) -> Option<Pending> {
+fn take_pending<T>(shared: &Mutex<Option<T>>) -> Option<T> {
    shared.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
@@ -333,7 +382,13 @@ pub fn add_discord_hooks<'js>(
                .response_hooks
                .borrow_mut()
                .insert(id, (owner_res.clone(), handler));
-            discord::add_response_hook(id, owner_res.clone(), parsed, Arc::clone(&granted));
+            discord::add_response_hook(
+               id,
+               owner_res.clone(),
+               parsed,
+               Arc::clone(&granted),
+               Permission::DiscordWrite,
+            );
             Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
                if let Some(registry) = ctx.userdata::<Registry<'js>>() {
                   registry.response_hooks.borrow_mut().remove(&id);

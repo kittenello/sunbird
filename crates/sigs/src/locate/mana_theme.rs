@@ -12,7 +12,10 @@
 //! 4-byte `u32` color in its epilogue while `get_mut` returns `&mut u32`
 //! directly.
 
-use phoenix_hook::image::Format;
+use phoenix_hook::{
+   arm64::Insn,
+   image::Format,
+};
 
 use crate::{
    Found,
@@ -20,6 +23,7 @@ use crate::{
       Func,
       Index,
       Isa,
+      Native,
       Op,
       Reg,
       Step,
@@ -130,17 +134,28 @@ fn locate_global<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    one("App::global::<ManaTheme>", &candidates)
 }
 
+/// Where `App::global::<ManaTheme>` reads `TypeId::of::<ManaTheme>()` from.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum TypeIdAt {
+   Data(usize),
+   /// macOS x86-64 moves each half in as a 64-bit immediate.
+   Imm(u64),
+}
+
 /// Collects all distinct non-code data addresses loaded near the start of
-/// `App::global::<ManaTheme>` as candidate `TypeId::of::<ManaTheme>()` slots.
-fn candidate_type_ids(ix: &Index<'_>, global: Func<'_>) -> Vec<usize> {
+/// `App::global::<ManaTheme>`, and the 64-bit immediates it moves, as
+/// candidate `TypeId::of::<ManaTheme>()` slots.
+fn candidate_type_ids(ix: &Index<'_>, global: Func<'_>) -> Vec<TypeIdAt> {
    const HEAD: usize = 32;
 
    let steps = global.steps();
    let head = &steps[..steps.len().min(HEAD)];
    let mut ids = Vec::new();
+   let mut halves = Vec::new();
    let mut pending_addr: Option<(u8, usize)> = None;
    for step in head {
       match step.op {
+         Op::Imm { value, .. } if value > u64::from(u32::MAX) => halves.push(TypeIdAt::Imm(value)),
          Op::Global {
             target,
             store: false,
@@ -170,6 +185,11 @@ fn candidate_type_ids(ix: &Index<'_>, global: Func<'_>) -> Vec<usize> {
    if let Some((_, target)) = pending_addr {
       ids.push(target);
    }
+   let mut ids = ids
+      .into_iter()
+      .map(TypeIdAt::Data)
+      .chain(halves)
+      .collect::<Vec<_>>();
    ids.sort_unstable();
    ids.dedup();
    ids
@@ -258,18 +278,38 @@ fn allocates_and_captures_arg1(ix: &Index<'_>, steps: &[crate::index::Step], siz
 /// candidate `TypeId`, verifying that it allocates `size_of::<ManaTheme>()`
 /// bytes (`align == 8`), copies `size` bytes from arg 1 into the allocation,
 /// notifies global observers (tag 3), and stores the `dyn Any` vtable.
-fn locate_set_global(ix: &Index<'_>, type_ids: &[usize]) -> Found<(usize, usize, usize)> {
+fn locate_set_global(ix: &Index<'_>, type_ids: &[TypeIdAt]) -> Found<(usize, usize, usize)> {
    let mut found = Vec::new();
    for &type_id in type_ids {
-      for func in ix.loaders(type_id..type_id + 1) {
+      let users = match type_id {
+         TypeIdAt::Data(slot) => ix.loaders(slot..slot + 1).into_iter().collect::<Vec<_>>(),
+         TypeIdAt::Imm(half) => {
+            let mut users = ix
+               .image
+               .find_bytes(&half.to_le_bytes())
+               .into_iter()
+               .filter_map(|hit| ix.function(hit))
+               .filter(|func| {
+                  func
+                     .steps()
+                     .iter()
+                     .any(|step| matches!(step.op, Op::Imm { value, .. } if value == half))
+               })
+               .collect::<Vec<_>>();
+            users.dedup_by_key(|func| func.start);
+            users
+         },
+      };
+      for func in users {
          let steps = func.steps();
          let notifies = steps.iter().any(|step| {
             matches!(
                step.op,
                Op::Imm { value: 3, .. }
+                  // Build 2383 stores the tag as a `u16`.
                   | Op::Store {
                      value: Value::Imm(3),
-                     size: 4,
+                     size: 2 | 4,
                      ..
                   }
             )
@@ -900,10 +940,11 @@ fn scene_draw_formatted(ix: &Index<'_>) -> Found<SceneDraw> {
    // `size_of::<Quad>()`.
    let ptr_disp = isize::try_from(quads + 8).map_err(|_| "quads offset overflows")?;
    let scene_arg = ix.isa.arg(1).ok_or("renderer draw has no scene argument")?;
-   let draw_steps = draw.steps();
-   if !reads_arg_field(ix.isa, &draw_steps, scene_arg, &[ptr_disp, ptr_disp + 8]) {
+   let reads = scene_reads(ix, &draw, scene_arg);
+   if !reads(&[ptr_disp, ptr_disp + 8]) {
       return Err(format!(
-         "renderer draw never reads the scene's quads at +{ptr_disp:#x}"
+         "renderer draw {:#x} never reads the scene's quads at +{ptr_disp:#x}",
+         draw.start
       ));
    }
    let mut candidates = draw.calls();
@@ -913,7 +954,8 @@ fn scene_draw_formatted(ix: &Index<'_>) -> Found<SceneDraw> {
          return false;
       };
       if ix.isa == Isa::Aarch64 {
-         return find_arm64_quads_offset(ix, func) == Some(quads);
+         return dx_quad_upload(ix, &func, quads)
+            || find_arm64_quads_offset(ix, func) == Some(quads);
       }
       ix.image
          .read(func.start, func.end - func.start)
@@ -924,15 +966,33 @@ fn scene_draw_formatted(ix: &Index<'_>) -> Found<SceneDraw> {
    }
    verify_quad_layout(ix)?;
    let shadows = shadows.filter(|&at| {
-      isize::try_from(at + 8)
-         .is_ok_and(|ptr| reads_arg_field(ix.isa, &draw_steps, scene_arg, &[ptr, ptr + 8]))
-         && shadow_layout_confirmed(ix)
+      isize::try_from(at + 8).is_ok_and(|ptr| reads(&[ptr, ptr + 8])) && shadow_layout_confirmed(ix)
    });
    Ok(SceneDraw {
       draw: draw.start,
       quads,
       shadows,
    })
+}
+
+/// Whether `draw` or one of its direct callees reads `[scene + disp]` for one
+/// of the displacements: build 2383 hands the scene on to an upload callee,
+/// with `&Scene` in the same argument register.
+fn scene_reads(ix: &Index<'_>, draw: &Func<'_>, scene: Reg) -> impl Fn(&[isize]) -> bool {
+   let mut readers = vec![draw.steps()];
+   readers.extend(
+      draw
+         .calls()
+         .into_iter()
+         .filter_map(|callee| ix.func(callee).ok())
+         .map(|callee| callee.steps()),
+   );
+   let isa = ix.isa;
+   move |disps| {
+      readers
+         .iter()
+         .any(|steps| reads_arg_field(isa, steps, scene, disps))
+   }
 }
 
 /// Whether `steps` load `[arg + disp]` for one of `disps` through a register
@@ -1214,13 +1274,11 @@ fn scene_draw_metal(ix: &Index<'_>) -> Found<SceneDraw> {
    };
 
    let draw = exact_loader(b"draw() called on headless renderer", "MetalRenderer::draw")?;
-   let draw_scene = exact_loader(b"allocating depth texture", "MetalRenderer::draw_scene")?;
-   if !draw.calls().contains(&draw_scene.start) {
-      return Err("MetalRenderer::draw does not call draw_scene".to_owned());
+   let mut candidates = vec![draw.start];
+   for callee in draw.calls() {
+      candidates.push(callee);
+      candidates.extend(ix.func(callee).map_or_default(|func| func.calls()));
    }
-
-   let mut candidates = draw_scene.calls();
-   candidates.push(draw_scene.start);
    candidates.sort_unstable();
    candidates.dedup();
 
@@ -1229,9 +1287,8 @@ fn scene_draw_metal(ix: &Index<'_>) -> Found<SceneDraw> {
       let Ok(func) = ix.func(addr) else {
          continue;
       };
-      if let Some(quads) = find_arm64_quads_offset(ix, func) {
-         quad_offsets.push(quads);
-      }
+      quad_offsets.extend(find_arm64_quads_offset(ix, func));
+      quad_offsets.extend(quads_end_offset(func));
    }
    quad_offsets.sort_unstable();
    quad_offsets.dedup();
@@ -1242,6 +1299,85 @@ fn scene_draw_metal(ix: &Index<'_>) -> Found<SceneDraw> {
       quads,
       shadows: None,
    })
+}
+
+/// `Scene::quads` from `Scene::batches`, which ends each primitive slice at
+/// `ptr + len * size_of`: two loads of the `Vec`'s `ptr` and `len`, then
+/// `mov xK, #160` and `madd _, len, xK, ptr`.
+fn quads_end_offset(func: Func<'_>) -> Option<usize> {
+   let steps = func.steps();
+   steps.windows(4).find_map(|window| {
+      let [ptr, len, size, end] = window else {
+         return None;
+      };
+      let (
+         Op::Load {
+            reg: ptr_reg,
+            base,
+            offset,
+            size: 8,
+         },
+         Op::Load {
+            reg: len_reg,
+            base: len_base,
+            offset: len_offset,
+            size: 8,
+         },
+         Op::Imm {
+            reg: size_reg,
+            value: 160,
+         },
+         Native::Arm64(Insn::Other(word)),
+      ) = (ptr.op, len.op, size.op, end.native)
+      else {
+         return None;
+      };
+      let field = |shift: u32| ((word >> shift) & 0x1F) as Reg;
+      (word & 0xFFE0_8000 == 0x9B00_0000
+         && len_base == base
+         && len_offset == offset + 8
+         && field(5) == len_reg
+         && field(16) == size_reg
+         && field(10) == ptr_reg)
+         .then(|| usize::try_from(offset).ok()?.checked_sub(8))
+         .flatten()
+   })
+}
+
+/// Whether `func` is the DirectX renderer's quad upload on Windows arm64: it
+/// tests the quads' length, `ldr len, [scene, #quads + 0x10]`, takes their
+/// `Vec`'s address, `add vec, scene, #quads`, nearby, and sizes the buffer
+/// with `mov w, #160`, `size_of::<Quad>()`.
+fn dx_quad_upload(ix: &Index<'_>, func: &Func<'_>, quads: usize) -> bool {
+   const NEAR: usize = 8;
+   const QUAD: u32 = 160;
+   if ix.image.format != Format::Pe {
+      return false;
+   }
+   let Some(bytes) = ix.image.read(func.start, func.end - func.start) else {
+      return false;
+   };
+   let words = bytes
+      .as_chunks::<4>()
+      .0
+      .iter()
+      .map(|&chunk| u32::from_le_bytes(chunk))
+      .collect::<Vec<_>>();
+   let imm12 = |word: u32| ((word >> 10) & 0xFFF) as usize;
+   let base = |word: u32| (word >> 5) & 0x1F;
+   let sized = words
+      .iter()
+      .any(|&word| word & 0x7FFF_FFE0 == (0x5280_0000 | QUAD << 5));
+   sized
+      && words.iter().enumerate().any(|(at, &len)| {
+         len & 0xFFC0_0000 == 0xF940_0000
+            && imm12(len) * 8 == quads + 0x10
+            && words[at.saturating_sub(NEAR)..(at + NEAR).min(words.len())]
+               .iter()
+               .any(|&add| {
+                  add & 0xFFC0_0000 == 0x9100_0000 && base(add) == base(len) && imm12(add) == quads
+               })
+      })
 }
 
 /// Decodes `Scene::quads` from `upload_scene_buffers` (or inlined `draw_scene`)

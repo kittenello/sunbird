@@ -30,15 +30,19 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_sigs::desktop::{
-   self,
-   MenuLayout,
-   icon_names,
-   layout,
+use phoenix_runtime::{
+   ChoiceSpec,
+   IconSpec,
+   WasmAction,
+   WasmTab,
 };
-use phoenix_sigs::locate::menu::{
-   self,
-   SubmenuLayout,
+use phoenix_sigs::{
+   layout,
+   locate::menu::{
+      MenuLayout,
+      SubmenuLayout,
+      icon_names,
+   },
 };
 
 use crate::{
@@ -118,10 +122,23 @@ pub struct ActionMeta {
    pub has_visible: bool,
    /// The action whose submenu this one sits in.
    pub parent:      Option<u64>,
+   pub owner:       Owner,
+}
+
+/// Which engine runs an action.
+#[derive(Clone, Copy, Debug)]
+pub enum Owner {
+   Js,
+   /// Wasm action `action`, or its submenu row `child`.
+   Wasm { action: u64, child: Option<u32> },
+   /// Wasm profile tab `tab`, opened for the message's author.
+   Tab(u64),
 }
 
 static ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static ACTIONS: LazyLock<RwLock<Vec<ActionMeta>>> = LazyLock::new(|| RwLock::new(Vec::new()));
+static JS_ACTIONS: RwLock<Vec<ActionMeta>> = RwLock::new(Vec::new());
+static WASM_ACTIONS: RwLock<Vec<ActionMeta>> = RwLock::new(Vec::new());
 
 /// Maps an opaque click token stored inside `RcInner::action_id` to the
 /// `(action_id, message_id, channel_id)` to invoke when the user clicks it.
@@ -194,7 +211,105 @@ static MENU_ACTION_VTBL: RcFnVtbl = RcFnVtbl {
 };
 
 /// Updates the menu-thread snapshot of registered `addMessageAction` entries.
-pub fn sync_actions(mut items: Vec<ActionMeta>) {
+pub fn sync_actions(items: Vec<ActionMeta>) {
+   if let Ok(mut guard) = JS_ACTIONS.write() {
+      *guard = items;
+   }
+   merge();
+}
+
+/// Adds wasm action `action`'s row and submenu rows.
+pub fn wasm_added(action: &WasmAction) {
+   // Clear of JS actions' ids, which count up from 1.
+   static NEXT: AtomicU64 = AtomicU64::new(1 << 48);
+   let meta = |choice: &ChoiceSpec, parent: Option<u64>, child| {
+      ActionMeta {
+         id: NEXT.fetch_add(1, Ordering::Relaxed),
+         label: choice.label.clone(),
+         icon: match &choice.icon {
+            Some(IconSpec::Mana(name)) => Some(name.clone()),
+            Some(IconSpec::Svg(_) | IconSpec::Url(_)) | None => None,
+         },
+         danger: choice.danger,
+         priority: action.priority,
+         has_visible: action.conditional && parent.is_none(),
+         parent,
+         owner: Owner::Wasm {
+            action: action.id,
+            child,
+         },
+      }
+   };
+   let row = meta(&action.row, None, None);
+   let parent = row.id;
+   let rows = std::iter::once(row).chain(
+      action
+         .children
+         .iter()
+         .zip(0..)
+         .map(|(child, index)| meta(child, Some(parent), Some(index))),
+   );
+   if let Ok(mut guard) = WASM_ACTIONS.write() {
+      guard.extend(rows);
+   }
+   merge();
+}
+
+/// Wasm profile tab `tab` as a row that opens it for the message's author.
+pub fn tab_added(tab: &WasmTab) {
+   static NEXT: AtomicU64 = AtomicU64::new(1 << 56);
+   let row = ActionMeta {
+      id:          NEXT.fetch_add(1, Ordering::Relaxed),
+      label:       tab.title.clone(),
+      icon:        None,
+      danger:      false,
+      priority:    tab.priority,
+      has_visible: false,
+      parent:      None,
+      owner:       Owner::Tab(tab.id),
+   };
+   if let Ok(mut guard) = WASM_ACTIONS.write() {
+      guard.push(row);
+   }
+   merge();
+}
+
+pub fn tab_removed(tab: u64) {
+   if let Ok(mut guard) = WASM_ACTIONS.write() {
+      guard.retain(|meta| !matches!(meta.owner, Owner::Tab(id) if id == tab));
+   }
+   merge();
+}
+
+/// The author of the message in `json`, as Phoenix serialized it.
+fn author_of(json: &str) -> Option<u64> {
+   #[derive(serde::Deserialize)]
+   struct Author {
+      id: String,
+   }
+
+   #[derive(serde::Deserialize)]
+   struct Message {
+      author: Option<Author>,
+   }
+
+   serde_json::from_str::<Message>(json).ok()?.author?.id.parse().ok()
+}
+
+pub fn wasm_removed(action: u64) {
+   if let Ok(mut guard) = WASM_ACTIONS.write() {
+      guard.retain(|meta| !matches!(meta.owner, Owner::Wasm { action: id, .. } if id == action));
+   }
+   merge();
+}
+
+/// Rebuilds the menu's snapshot from both engines' actions.
+fn merge() {
+   let mut items = [&JS_ACTIONS, &WASM_ACTIONS]
+      .iter()
+      .filter_map(|list| list.read().ok().map(|list| list.clone()))
+      .flatten()
+      .collect::<Vec<_>>();
    items.sort_by_key(|item| (item.priority, item.id));
    let len = items.len();
    if let Ok(mut guard) = ACTIONS.write() {
@@ -213,13 +328,34 @@ fn ensure_worker() -> &'static mpsc::Sender<PendingClick> {
          .name("sunbird-msg-act".to_owned())
          .spawn(move || {
             while let Ok(click) = rx.recv() {
-               if let Some(engine) = phoenix_runtime::engine() {
-                  crate::js::ui::invoke_message_action(
-                     &engine,
-                     click.action,
-                     click.message,
-                     click.channel,
-                  );
+               let owner = ACTIONS.read().ok().and_then(|actions| {
+                  Some(actions.iter().find(|meta| meta.id == click.action)?.owner)
+               });
+               match owner {
+                  Some(Owner::Wasm { action, child }) => {
+                     phoenix_runtime::wasm_action_press(
+                        action,
+                        child,
+                        &message_json(click.message, click.channel),
+                     );
+                  },
+                  Some(Owner::Tab(tab)) => {
+                     match author_of(&message_json(click.message, click.channel)) {
+                        Some(user) => phoenix_runtime::wasm_tab_opened(tab, user),
+                        None => phoenix_ui_desktop::toast("This message has no author to show"),
+                     }
+                  },
+                  Some(Owner::Js) => {
+                     if let Some(engine) = phoenix_runtime::engine() {
+                        crate::js::ui::invoke_message_action(
+                           &engine,
+                           click.action,
+                           click.message,
+                           click.channel,
+                        );
+                     }
+                  },
+                  None => {},
                }
             }
          });
@@ -256,8 +392,33 @@ unsafe extern "C" fn menu_action_callback(
    }
 }
 
+/// Message `message_id` as the menu or Phoenix's cache has it, or only its
+/// ids when neither does.
+fn message_json(message_id: u64, channel_id: u64) -> String {
+   menu_message(message_id)
+      .or_else(|| crate::rows::json(message_id).map(|json| json.to_string()))
+      .unwrap_or_else(|| {
+         #[derive(serde::Serialize)]
+         struct Ids {
+            id:         String,
+            channel_id: String,
+         }
+         serde_json::to_string(&Ids {
+            id:         message_id.to_string(),
+            channel_id: channel_id.to_string(),
+         })
+         .unwrap_or_default()
+      })
+}
+
 /// Mana's icon names in id order, from [`icon_names`].
 static ICON_NAMES: OnceLock<Vec<String>> = OnceLock::new();
+
+/// `icon`'s name in the running build's Mana set, as [`map_icon`] reads it.
+pub fn mana_name(icon: &str) -> Option<&'static str> {
+   let id = map_icon(Some(icon))?;
+   ICON_NAMES.get()?.get(usize::from(id)).map(String::as_str)
+}
 
 /// A plugin's icon as a Mana icon id: `res://ic_mana_angle_brackets` is
 /// `AngleBrackets`. Without an icon, the puzzle piece mobile shows too.
@@ -323,7 +484,7 @@ fn legacy_icon(icon: &str) -> Option<u16> {
 
 /// Locates and hooks `MessageContextMenu` from `DllMain`.
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   match crate::located::get("desktop::icon_names", || icon_names(image)) {
+   match crate::located::get("menu::icon_names", || icon_names(image)) {
       Ok(names) => {
          let _ = ICON_NAMES.set(names);
       },
@@ -334,9 +495,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       arm64::install(image, ix);
       return;
    }
-   let menu = match crate::located::get("desktop::message_context_menu", || {
-      desktop::message_context_menu(image)
-   }) {
+   let menu = match crate::located::MESSAGE_CONTEXT_MENU.get(ix) {
       Ok(menu) => menu,
       Err(err) => {
          log::warn!("desktop context menu: {err}, skipping");
@@ -357,17 +516,19 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       return;
    };
 
-   // SAFETY: every address was validated by `desktop::message_context_menu`.
+   // SAFETY: every address was validated by `menu::message_context_menu`.
    let syms = unsafe {
       MenuSymbols {
          orig_build:        Some(orig_build),
-         msg_ptr_offset:    menu.msg_ptr_offset,
-         msg_id_offset:     menu.msg_id_offset,
-         channel_id_offset: menu.channel_id_offset,
+         msg_ptr_offset:    menu.message,
+         msg_id_offset:     menu.message_id_offset,
+         channel_id_offset: menu.message_channel_offset,
          props_new:         std::mem::transmute::<usize, PropsNewFn>(menu.props_new),
          with_id:           std::mem::transmute::<usize, WithIdFn>(menu.with_id),
          with_icon:         std::mem::transmute::<usize, WithIconFn>(menu.with_icon),
-         with_color:        Some(std::mem::transmute::<usize, WithColorFn>(menu.with_color)),
+         with_color:        menu
+            .with_color
+            .map(|func| std::mem::transmute::<usize, WithColorFn>(func)),
          vec_push:          std::mem::transmute::<usize, VecPushFn>(menu.vec_push),
          separator_tag:     Some(layout::MENU_ITEM_SEPARATOR_TAG),
          layout:            menu.layout,
@@ -384,9 +545,9 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       "desktop context menu: hooked MessageContextMenu @ {:#x} (msg +{:#x}, id +{:#x}, ch +{:#x}) \
        {:x?}",
       menu.build_fn,
-      menu.msg_ptr_offset,
-      menu.msg_id_offset,
-      menu.channel_id_offset,
+      menu.message,
+      menu.message_id_offset,
+      menu.message_channel_offset,
       menu.layout,
    );
 }
@@ -522,9 +683,20 @@ fn append_plugin_actions(
          if !action.has_visible {
             return true;
          }
-         phoenix_runtime::engine().is_none_or(|engine| {
-            crate::js::ui::check_action_visible(&engine, action.id, message_id, channel_id)
-         })
+         match action.owner {
+            Owner::Wasm { action, .. } => {
+               phoenix_runtime::wasm_action_visible(
+                  action,
+                  &message_json(message_id, channel_id),
+               )
+            },
+            Owner::Tab(_) => true,
+            Owner::Js => {
+               phoenix_runtime::engine().is_none_or(|engine| {
+                  crate::js::ui::check_action_visible(&engine, action.id, message_id, channel_id)
+               })
+            },
+         }
       })
       .collect();
    if visible.is_empty() {
@@ -637,7 +809,8 @@ fn action_item(
 
 /// The layout plugin submenus copy, with [`SUBMENU_VTBL`] set up for it.
 fn submenu(ix: &crate::located::LazyIndex<'_>) -> Option<SubmenuLayout> {
-   let layout = crate::located::get("menu::submenu", || menu::submenu(ix))
+   let layout = crate::located::SUBMENU
+      .get(ix)
       .inspect_err(|err| log::warn!("desktop context menu: {err}, submenus show inline"))
       .ok()?;
    let build = build_submenu as *const () as usize;
@@ -741,7 +914,7 @@ unsafe extern "C" fn build_submenu(out: *mut RawMenuVec, data: *const u64) -> *m
 }
 
 /// `MessageContextMenu` on macOS, arm64
-/// ([`phoenix_sigs::macos::message_context_menu`]).
+/// ([`phoenix_sigs::locate::menu::message_context_menu`]).
 ///
 /// The builder takes `x0` input, `x1` the context the item constructors take,
 /// `x2`..`x5` and `d0`, and returns `Vec<MenuItem>` through `x8`, which a
@@ -763,6 +936,7 @@ mod arm64 {
       Image,
       sret_caller,
    };
+
    use super::{
       ACTIVE_COUNT,
       MENU_SYMS,
@@ -796,7 +970,7 @@ mod arm64 {
    }
 
    pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-      let menu = match phoenix_sigs::macos::message_context_menu(image) {
+      let menu = match crate::located::MESSAGE_CONTEXT_MENU.get(ix) {
          Ok(menu) => menu,
          Err(err) => {
             log::warn!("desktop context menu: {err}, skipping");

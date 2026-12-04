@@ -1,10 +1,7 @@
 use std::sync::OnceLock;
 
 use phoenix_hook::image::Image;
-use phoenix_sigs::locate::mana_theme::{
-   self,
-   SceneDraw,
-};
+use phoenix_sigs::locate::mana_theme::SceneDraw;
 
 use crate::gpui_theme::geometry::{
    QUAD_SIZE,
@@ -191,9 +188,9 @@ mod abi {
    }
 }
 
-/// Windows `DirectXRenderer::draw` takes `(rcx, rdx, r8d)` and returns a
-/// pointer-sized `Result` in `rax`.
-#[cfg(all(target_arch = "x86_64", windows))]
+/// Windows `DirectXRenderer::draw` takes `(rcx, rdx, r8d)` or `(x0, x1, w2)`
+/// and returns a pointer-sized `Result` in `rax` or `x0`.
+#[cfg(windows)]
 mod abi {
    use std::sync::OnceLock;
 
@@ -219,8 +216,8 @@ mod abi {
 }
 
 /// macOS `MetalRenderer::draw(&mut self, scene: &Scene)` takes `(x0, x1)`
-/// and returns `()`.
-#[cfg(all(arm64_desktop, target_os = "macos"))]
+/// or `(rdi, rsi)` and returns `()`.
+#[cfg(target_os = "macos")]
 mod abi {
    use std::sync::OnceLock;
 
@@ -238,7 +235,7 @@ mod abi {
       let Some(orig) = ORIG_DRAW.get().copied() else {
          return;
       };
-      // SAFETY: `a1` (`x1`) is `&Scene`; `_guard` restores radii on exit.
+      // SAFETY: `a1` is `&Scene`; `_guard` restores radii on exit.
       let _guard = unsafe { super::scale_scene_radii(a1) };
       // SAFETY: forwarding `(renderer, scene)` to `orig`.
       unsafe { orig(a0, a1) };
@@ -247,7 +244,7 @@ mod abi {
 
 #[cfg(any(x86_desktop, arm64_desktop))]
 pub(super) fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found = match crate::located::get("mana_theme::scene_draw", || mana_theme::scene_draw(ix)) {
+   let found = match crate::located::SCENE_DRAW.get(ix) {
       Ok(found) => found,
       Err(err) => {
          log::warn!("desktop themes: radius hook disabled: {err}");

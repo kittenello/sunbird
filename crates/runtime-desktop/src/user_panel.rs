@@ -1,5 +1,6 @@
 //! Panels plugins add to the user area above the account row
-//! (`phoenix.ui.addUserPanel`): a title, a subtitle and a row of buttons.
+//! (`phoenix.ui.addUserPanel`, and `ui.add-user-panel` for wasm plugins): an
+//! image beside a title over a subtitle, a progress bar and a row of buttons.
 //!
 //! The detour on the user panel render only marks the thread while the render
 //! runs. The render names its panel stack `user-panels` through `Div::id`, and
@@ -39,6 +40,7 @@ use crate::{
       gpui_px,
       gpui_rems,
       h_row,
+      image_any,
       push_any,
       push_div,
       raw_div,
@@ -76,6 +78,8 @@ pub struct Progress {
 /// A plugin panel as the render draws it.
 pub struct Panel {
    pub id:       u64,
+   /// A URL drawn square before the title and subtitle, as tall as both.
+   pub image:    Option<String>,
    pub title:    String,
    pub subtitle: String,
    pub progress: Option<Progress>,
@@ -128,6 +132,10 @@ const GAP_PX: f32 = 6.0;
 const PROGRESS_PX: f32 = 24.0;
 const BAR_PX: f32 = 4.0;
 const BUTTONS_PX: f32 = 28.0;
+/// The image is as tall as the title and subtitle, with a little room and
+/// rounding.
+const IMAGE_GAP_PX: f32 = 8.0;
+const IMAGE_RADIUS_PX: f32 = 4.0;
 
 /// How tall `panel` draws.
 fn height(panel: &Panel) -> f32 {
@@ -207,8 +215,12 @@ unsafe extern "C" fn detour(a0: usize, a1: usize, a2: usize, a3: usize, a4: usiz
    let orig = *ORIG.get().expect("the detour only runs once ORIG is set");
    let outer = IN_PANEL.replace(true);
    let cards = CARDS.take();
+   // The render's last argument is `&mut App`, which `img` takes on newer
+   // builds; keep it on this thread while the render and panel cards build.
    // SAFETY: forwards every argument to the render.
-   let out = unsafe { orig(a0, a1, a2, a3, a4) };
+   let out = crate::gpui::with_app(ptr::with_exposed_provenance_mut(a4), || unsafe {
+      orig(a0, a1, a2, a3, a4)
+   });
    IN_PANEL.set(outer);
    if !CARDS.replace(cards).is_empty() {
       // A `Div` has no drop of its own here, so cards the wrap call never took leak.
@@ -244,6 +256,11 @@ unsafe extern "C" fn wrap_detour(slot: usize, stack: *mut u8, rc: usize, ret: us
    }
    // SAFETY: forwards the wrap call's own arguments.
    unsafe { wrap(slot, stack, rc) }
+}
+
+/// Whether the user panel render is hooked, so panels draw.
+pub fn hooked() -> bool {
+   ORIG.get().is_some()
 }
 
 /// Whether this thread is inside the user panel render.
@@ -342,7 +359,7 @@ fn card(panel: &Panel, top: f32, px: f32) -> Option<RawDiv> {
       s.length(s.at.border_widths[2], gpui_px(1.0));
       s.hsla(s.at.border_color, line);
    });
-   card = push_div(card, text_block(&panel.title, &panel.subtitle)?);
+   card = push_div(card, heading(panel)?);
    if let Some(progress) = &panel.progress {
       card = push_div(card, progress_bar(progress, line, accent, muted)?);
    }
@@ -361,6 +378,29 @@ fn card(panel: &Panel, top: f32, px: f32) -> Option<RawDiv> {
       card = push_div(card, row);
    }
    Some(card)
+}
+
+/// The panel's title over its subtitle, after its image when it has one.
+fn heading(panel: &Panel) -> Option<RawDiv> {
+   let text = text_block(&panel.title, &panel.subtitle)?;
+   let Some(url) = &panel.image else {
+      return Some(text);
+   };
+   let mut row = h_row(IMAGE_GAP_PX, false)?;
+   style_div(&mut row, |s| s.length(s.at.size[0], W_FULL));
+   if let Some(mut image) = image_any(url, TEXT_PX, TEXT_PX, 0.0) {
+      let mut frame = raw_div()?;
+      style_div(&mut frame, |s| {
+         s.length(s.at.size[0], gpui_px(TEXT_PX));
+         s.length(s.at.size[1], gpui_px(TEXT_PX));
+         s.float(s.at.flex_shrink, 0.0);
+         s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
+         s.lengths(&s.at.corner_radii, gpui_px(IMAGE_RADIUS_PX));
+      });
+      push_any(&mut frame, &mut image);
+      row = push_div(row, frame);
+   }
+   Some(push_div(row, text))
 }
 
 /// A bar in the theme's border color filled in its accent color, over a row
@@ -479,7 +519,9 @@ fn press(id: u64) {
          .name("sunbird-user-panel".to_owned())
          .spawn(move || {
             while let Ok(id) = rx.recv() {
-               if let Some(engine) = phoenix_runtime::engine() {
+               if id & phoenix_runtime::wasm::OWNED != 0 {
+                  phoenix_runtime::wasm_button_pressed(id);
+               } else if let Some(engine) = phoenix_runtime::engine() {
                   js::ui::press_user_panel_button(&engine, id);
                }
             }

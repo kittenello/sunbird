@@ -31,6 +31,10 @@ const PM_REMOVE: usize = 1;
 const VK_CONTROL: i32 = 0x11;
 const VK_SHIFT: i32 = 0x10;
 const VK_MENU: i32 = 0x12;
+const VK_LCONTROL: i32 = 0xA2;
+const VK_RCONTROL: i32 = 0xA3;
+const VK_LMENU: i32 = 0xA4;
+const VK_RMENU: i32 = 0xA5;
 
 static WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
 
@@ -98,6 +102,11 @@ fn take_key(wparam: usize, lparam: isize) -> bool {
    }
    // SAFETY: reads the calling thread's keyboard state.
    let down = |vk| unsafe { GetKeyState(vk) } < 0;
+   // AltGr arrives as a synthetic left Ctrl plus right Alt, so on layouts with
+   // AltGr characters it would otherwise read as a Ctrl+Alt shortcut.
+   if down(VK_LCONTROL) && down(VK_RMENU) && !down(VK_RCONTROL) && !down(VK_LMENU) {
+      return false;
+   }
    let shortcut = crate::Shortcut {
       key,
       ctrl: down(VK_CONTROL),

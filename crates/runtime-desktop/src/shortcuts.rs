@@ -15,6 +15,25 @@ use phoenix_ui_desktop::Shortcut;
 /// The keys plugins registered, each with how many handlers hold it.
 static KEYS: Mutex<Vec<(Shortcut, usize)>> = Mutex::new(Vec::new());
 static WORKER: OnceLock<mpsc::Sender<Shortcut>> = OnceLock::new();
+/// The wasm plugins' shortcuts by their ids.
+static WASM: Mutex<Vec<(u64, Shortcut)>> = Mutex::new(Vec::new());
+
+/// Holds `shortcut` for wasm shortcut `id`.
+pub fn hold_wasm(id: u64, shortcut: Shortcut) {
+   hold(shortcut);
+   WASM.lock().unwrap_or_else(PoisonError::into_inner).push((id, shortcut));
+}
+
+/// Lets wasm shortcut `id` go.
+pub fn release_wasm(id: u64) {
+   let mut wasm = WASM.lock().unwrap_or_else(PoisonError::into_inner);
+   let Some(at) = wasm.iter().position(|(held, _)| *held == id) else {
+      return;
+   };
+   let (_, shortcut) = wasm.remove(at);
+   drop(wasm);
+   release(shortcut);
+}
 
 /// Starts taking `shortcut` from Discord, until the matching [`release`].
 pub fn hold(shortcut: Shortcut) {
@@ -55,6 +74,16 @@ fn worker() -> &'static mpsc::Sender<Shortcut> {
             while let Ok(shortcut) = rx.recv() {
                if let Some(engine) = phoenix_runtime::engine() {
                   crate::js::ui::run_shortcut(&engine, shortcut);
+               }
+               let ids = WASM
+                  .lock()
+                  .unwrap_or_else(PoisonError::into_inner)
+                  .iter()
+                  .filter(|(_, held)| *held == shortcut)
+                  .map(|(id, _)| *id)
+                  .collect::<Vec<_>>();
+               for id in ids {
+                  phoenix_runtime::wasm_button_pressed(id);
                }
             }
          });
@@ -113,9 +142,17 @@ pub mod linux {
    static WAIT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
    static GET_CLASS: OnceLock<GetClass> = OnceLock::new();
    static KEYBOARD: OnceLock<Dispatcher> = OnceLock::new();
-   static WAYLAND_MODS: AtomicU32 = AtomicU32::new(0);
+   static MODIFIERS: AtomicU32 = AtomicU32::new(0);
    /// The evdev code of the taken key still held down, 0 for none.
    static HELD: AtomicU32 = AtomicU32::new(0);
+
+   pub fn tap_modifiers() -> phoenix_runtime::TapModifiers {
+      let state = MODIFIERS.load(Ordering::Relaxed);
+      phoenix_runtime::TapModifiers {
+         ctrl:  state & CONTROL != 0,
+         shift: state & SHIFT != 0,
+      }
+   }
 
    /// Hooks both libraries before GPUI connects, loading libwayland-client
    /// early when it is installed. libxkbcommon-x11, which Discord links,
@@ -235,6 +272,11 @@ pub mod linux {
          };
          let key = matches!(kind, KEY_PRESS | KEY_RELEASE)
             && filter(code.wrapping_sub(EVDEV), kind == KEY_PRESS, state);
+         // X11 button, motion and crossing events carry the same modifier
+         // field.
+         if matches!(kind, 4..=8) {
+            MODIFIERS.store(state, Ordering::Relaxed);
+         }
          if !key {
             return event;
          }
@@ -286,16 +328,18 @@ pub mod linux {
       message: *const c_void,
       args: *const u64,
    ) -> c_int {
+      const LEAVE: u32 = 2;
       const KEY: u32 = 3;
-      const MODIFIERS: u32 = 4;
+      const MODIFIERS_EVENT: u32 = 4;
 
       // SAFETY: libwayland passes the event's arguments, `key(serial, time,
       // key, state)` or `modifiers(serial, depressed, latched, locked,
       // group)`, each a word whose low half is the `u32`.
       let word = |at: usize| unsafe { args.add(at).cast::<u32>().read() };
       match opcode {
-         MODIFIERS => WAYLAND_MODS.store(word(1) | word(2), Ordering::Relaxed),
-         KEY if filter(word(2), word(3) != 0, WAYLAND_MODS.load(Ordering::Relaxed)) => {
+         MODIFIERS_EVENT => MODIFIERS.store(word(1) | word(2), Ordering::Relaxed),
+         LEAVE => MODIFIERS.store(0, Ordering::Relaxed),
+         KEY if filter(word(2), word(3) != 0, MODIFIERS.load(Ordering::Relaxed)) => {
             return 0;
          },
          _ => {},

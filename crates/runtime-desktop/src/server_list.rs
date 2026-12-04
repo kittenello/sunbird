@@ -59,17 +59,19 @@ pub struct Button {
    pub label: String,
 }
 
-/// `fn(out, &Rail, index, u32, bool, window, cx) -> out`. The two small
-/// arguments ride in whole registers or stack slots, so they pass through as
-/// `usize`.
+/// `fn(out, &Rail, index, u32, bool, window, cx) -> out`, with one more
+/// word before the window from build 2383. The small arguments ride in whole
+/// registers or stack slots, so all pass through as `usize`, and older builds
+/// never read the extra last one.
 type ItemFn = unsafe extern "C" fn(
    *mut RawAnyElement,
    *mut u8,
    usize,
    usize,
    usize,
-   *mut c_void,
-   *mut c_void,
+   usize,
+   usize,
+   usize,
 ) -> *mut RawAnyElement;
 
 /// `fn(out, &Rail, window, cx) -> out`, the list's render.
@@ -113,8 +115,9 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       log::warn!("server list: GPUI push primitives unavailable, no plugin buttons");
       return;
    }
-   let found = crate::located::get("rail::list", || rail::list(ix))
-      .and_then(|list| Ok((list, crate::located::get("rail::item", || rail::item(ix))?)));
+   let found = crate::located::RAIL_LIST
+      .get(ix)
+      .and_then(|list| Ok((list, crate::located::RAIL_ITEM.get(ix)?)));
    let (list, entries) = match found {
       Ok(found) => found,
       Err(err) => {
@@ -216,14 +219,15 @@ extern "C" fn item(
    index: usize,
    a3: usize,
    a4: usize,
-   window: *mut c_void,
-   cx: *mut c_void,
+   a5: usize,
+   a6: usize,
+   a7: usize,
 ) -> *mut RawAnyElement {
    // The jump is written just before `ORIGINAL` is set, all before Discord
    // runs.
    let original = *ORIGINAL.wait();
    // SAFETY: the trampoline runs the original with Phoenix's arguments.
-   let returned = unsafe { original(out, rail, index, a3, a4, window, cx) };
+   let returned = unsafe { original(out, rail, index, a3, a4, a5, a6, a7) };
    if index == HOME && !returned.is_null() {
       let _ = panic::catch_unwind(AssertUnwindSafe(|| decorate(returned)));
    }
@@ -274,7 +278,7 @@ fn pill(button: &Button) -> Option<RawDiv> {
       s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
       s.solid_background(color_to_hsla(palette.bg_surface, None));
    });
-   #[cfg(windows)]
+   #[cfg(all(windows, x86_desktop))]
    gpui::hover_background(
       &mut pill,
       &format!("sunbird-server-list-button-{}", button.id),
@@ -349,7 +353,9 @@ fn worker() -> Option<&'static mpsc::Sender<u64>> {
       .name("sunbird-server-list".to_owned())
       .spawn(move || {
          while let Ok(id) = rx.recv() {
-            if let Some(engine) = phoenix_runtime::engine() {
+            if id & phoenix_runtime::wasm::OWNED != 0 {
+               phoenix_runtime::wasm_button_pressed(id);
+            } else if let Some(engine) = phoenix_runtime::engine() {
                js::ui::press_server_list_button(&engine, id);
             }
          }

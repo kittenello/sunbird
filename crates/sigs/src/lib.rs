@@ -8,18 +8,12 @@
 
 use std::ffi::c_void;
 
-#[cfg(desktop_locators)]
-pub mod desktop;
 #[cfg(feature = "file")] pub mod file;
-#[cfg(desktop_locators)]
-pub mod gateway_send;
-#[cfg(desktop_locators)]
-pub mod http;
 pub mod index;
+#[cfg(desktop_locators)]
+pub mod layout;
 pub mod ios;
 pub mod locate;
-#[cfg(desktop_locators)]
-pub mod macos;
 pub mod registry;
 
 /// What a locator found, or why this build does not match it.
@@ -35,6 +29,14 @@ fn one<T: Copy>(what: &str, found: &[T]) -> Found<T> {
       [only] => Ok(*only),
       _ => Err(format!("{what} matched {} times", found.len())),
    }
+}
+
+/// The one distinct value in `found`, or how many there were.
+#[cfg(desktop_locators)]
+fn only<T: Copy + Ord>(mut found: Vec<T>, what: &str) -> Found<T> {
+   found.sort_unstable();
+   found.dedup();
+   one(what, &found)
 }
 
 /// `flag_override: Option<_>` in the store state, as the byte offsets of its
@@ -80,7 +82,11 @@ pub const MACOS_MALLOC: &str = "MallocNanoZone";
 
 /// Name of the plugin bundle the patcher stores next to the loader in the APK's
 /// native library directory, a JSON object of plugin name to source.
+///
+/// Wasm plugins sit under their name plus [`WASM_SUFFIX`], as base64.
 pub const PLUGIN_BUNDLE: &str = "libplm.plugins.so";
+
+pub const WASM_SUFFIX: &str = ".wasm";
 
 /// Offset of the handler pointer in a gateway registry entry `{name ptr, name
 /// len, handler}`.

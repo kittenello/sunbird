@@ -21,6 +21,9 @@ type SessionFn = unsafe extern "C" fn(*mut u8, *mut u8) -> *mut u8;
 /// The session's parse of READY text under 2 MB, `fn(out, ptr, len) -> out`.
 type TextFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
 
+/// Largest READY the session path may replace.
+const TEXT_MAX: usize = 2 * 1024 * 1024;
+
 static SESSION: OnceLock<(SessionFn, ReadySession)> = OnceLock::new();
 static TEXT: OnceLock<TextFn> = OnceLock::new();
 /// The last rewritten READY, which the payload borrows, kept until the next.
@@ -99,6 +102,12 @@ unsafe fn rewrite(payload: *mut u8, session: &ReadySession) {
    };
    if ptr == 0 {
       log::warn!("ready: a READY without its text passes unhooked");
+      return;
+   }
+   // READY's entries already borrow the original text, so a replacement leaves
+   // them dangling and every guild lookup fails.
+   if len > TEXT_MAX {
+      log::warn!("ready: READY of {} KB passes unhooked", len / 1024);
       return;
    }
    // SAFETY: the payload borrows the text for the handler's call.

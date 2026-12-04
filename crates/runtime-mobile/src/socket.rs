@@ -12,8 +12,15 @@ use phoenix_wire::{
    decode_dispatch,
    edit_frames,
 };
-use serde::Deserialize;
-use serde_json::value::RawValue;
+use serde::{
+   Deserialize,
+   Serialize,
+};
+use serde_json::{
+   Map,
+   Value,
+   value::RawValue,
+};
 
 use crate::{
    bridge::{
@@ -35,6 +42,35 @@ struct Message<'a> {
    d: Option<&'a RawValue>,
 }
 
+#[derive(Deserialize)]
+struct Ready<'a> {
+   #[serde(borrow)]
+   user: &'a RawValue,
+}
+
+#[derive(Deserialize, Serialize)]
+struct User {
+   #[serde(default)]
+   flags:        u64,
+   #[serde(default)]
+   public_flags: u64,
+   #[serde(flatten)]
+   rest:         Map<String, Value>,
+}
+
+fn with_staff(data: &str) -> Option<String> {
+   const STAFF: u64 = 1;
+
+   let user = serde_json::from_str::<Ready<'_>>(data).ok()?.user.get();
+   let mut parsed = serde_json::from_str::<User>(user).ok()?;
+   parsed.flags |= STAFF;
+   parsed.public_flags |= STAFF;
+   let marked = serde_json::to_string(&parsed).ok()?;
+
+   let start = user.as_ptr().addr() - data.as_ptr().addr();
+   Some([&data[..start], &marked, &data[start + user.len()..]].concat())
+}
+
 pub struct Socket;
 
 impl Sink for Socket {
@@ -48,7 +84,9 @@ impl Sink for Socket {
       let Some(ready) = *READY.get_or_init(|| gateway::event("READY")) else {
          return Action::Pass;
       };
-      if !gateway::listened(ready) || memmem::find(frame, READY_TAG).is_none() {
+      // iOS has no native staff hook, so the flag rides in on READY instead.
+      let staff = cfg!(target_os = "ios") && phoenix_runtime::staff_enabled();
+      if !(staff || gateway::listened(ready)) || memmem::find(frame, READY_TAG).is_none() {
          return Action::Pass;
       }
       let Ok(items) = decode_dispatch(frame) else {
@@ -67,7 +105,11 @@ impl Sink for Socket {
             }
             let message = serde_json::from_slice::<Message<'_>>(body).ok()?;
             let data = message.d.filter(|_| message.t == Some("READY"))?.get();
-            let json = gateway::intercept(ready, data)?;
+            let intercepted = gateway::intercept(ready, data);
+            let marked = staff
+               .then(|| with_staff(intercepted.as_deref().unwrap_or(data)))
+               .flatten();
+            let json = marked.or(intercepted)?;
             let start = data.as_ptr().addr() - body.as_ptr().addr();
             let head = &frame[item.offset..item.offset + item.len - body.len()];
             let mut out = Vec::with_capacity(head.len() + body.len() - data.len() + json.len());

@@ -14,6 +14,7 @@ use std::{
    },
    sync::{
       Mutex,
+      OnceLock,
       PoisonError,
       atomic::{
          AtomicBool,
@@ -123,7 +124,7 @@ fn run() {
 
 /// Spawns the launcher to start Discord again once this process exits, then
 /// exits. Returns only when it could not.
-fn restart() -> Result<(), String> {
+pub fn restart() -> Result<(), String> {
    let launcher = phoenix_ui_desktop::launcher().ok_or("the Sunbird launcher is not installed")?;
    spawn_after_exit(&launcher, std::process::id())
       .map_err(|err| format!("{}: {err}", launcher.display()))?;
@@ -158,6 +159,8 @@ fn spawn_after_exit(launcher: &Path, pid: u32) -> std::io::Result<()> {
       .args(["-c", script, "_"])
       .arg(pid.to_string())
       .arg(launcher)
+      .env_remove("LD_PRELOAD")
+      .env_remove("DYLD_INSERT_LIBRARIES")
       .stdin(Stdio::null())
       .stdout(Stdio::null())
       .stderr(Stdio::null())
@@ -201,8 +204,10 @@ pub fn update_launcher(crcs: &BTreeMap<String, u32>) -> Result<bool, String> {
    replace_launcher(home, &launcher, expected)
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, target_arch = "x86_64"))]
 const LAUNCHER: &str = "sunbird-windows-x86_64.exe";
+#[cfg(all(windows, target_arch = "aarch64"))]
+const LAUNCHER: &str = "sunbird-windows-aarch64.exe";
 #[cfg(target_os = "linux")]
 const LAUNCHER: &str = "sunbird-linux.sh";
 #[cfg(target_os = "macos")]
@@ -357,8 +362,18 @@ pub fn install_loader(version: &str, update: &Update) -> Result<(), String> {
       .map_err(|err| format!("write {}: {err}", stamp.display()))
 }
 
-#[cfg(windows)]
+/// Whether the running loader is one a launcher installed, so an in-app
+/// update can replace it.
+pub fn installs_loader() -> bool {
+   static INSTALLS: OnceLock<bool> = OnceLock::new();
+
+   *INSTALLS.get_or_init(|| loaded_path().is_ok_and(|path| path.with_file_name(STAMP).is_file()))
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 const ASSET: &str = "phoenix-windows-x86_64.dll";
+#[cfg(all(windows, target_arch = "aarch64"))]
+const ASSET: &str = "phoenix-windows-aarch64.dll";
 #[cfg(windows)]
 const MAGIC: &[u8] = b"MZ";
 /// `crates/inject` keeps the installed loader's version here.
@@ -372,8 +387,10 @@ const ASSET: &str = "libphoenix-linux-aarch64.so";
 #[cfg(target_os = "linux")]
 const MAGIC: &[u8] = b"\x7fELF";
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const ASSET: &str = "libphoenix-macos-arm64.dylib";
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+const ASSET: &str = "libphoenix-macos-x86_64.dylib";
 /// A 64-bit Mach-O.
 #[cfg(target_os = "macos")]
 const MAGIC: &[u8] = &[0xCF, 0xFA, 0xED, 0xFE];
@@ -392,6 +409,7 @@ fn swap(dest: &Path, bytes: &[u8]) -> Result<(), String> {
 fn swap(dest: &Path, bytes: &[u8]) -> Result<(), String> {
    swap_in(dest, bytes, |tmp| {
       let signed = std::process::Command::new("/usr/bin/codesign")
+         .env_remove("DYLD_INSERT_LIBRARIES")
          .args(["--force", "--sign", "-"])
          .arg(tmp)
          .status()

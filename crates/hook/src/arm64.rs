@@ -4,7 +4,10 @@
 
 use std::ops::Range;
 
-use crate::image::Image;
+use crate::image::{
+   Format,
+   Image,
+};
 
 /// A register number, 31 for `sp`/`xzr` depending on the instruction.
 pub type Reg = u8;
@@ -48,6 +51,14 @@ pub enum Insn {
       offset: usize,
       size:   usize,
    },
+   /// `ldr`/`ldrb`/`ldrh` of `size` bytes at `[rn, rm]`, with any extend or
+   /// shift of `rm`.
+   LoadReg {
+      rt:   Reg,
+      rn:   Reg,
+      rm:   Reg,
+      size: usize,
+   },
    /// `str`/`strb`/`strh` with an unsigned scaled offset.
    Store {
       rt:     Reg,
@@ -74,6 +85,13 @@ pub enum Insn {
       imm:  u64,
       wide: bool,
    },
+   /// `bic rd, rn, rm` with no shift, `rn & !rm`.
+   Bic {
+      rd:   Reg,
+      rn:   Reg,
+      rm:   Reg,
+      wide: bool,
+   },
    /// `mov rd, rm` (`orr rd, xzr, rm`).
    MovReg {
       rd:   Reg,
@@ -85,6 +103,14 @@ pub enum Insn {
    Cset {
       rd:   Reg,
       cond: u8,
+   },
+   /// `csinc rd, rn, rm, cond`: `rd = cond ? rn : rm + 1`.
+   Csinc {
+      rd:   Reg,
+      rn:   Reg,
+      rm:   Reg,
+      cond: u8,
+      wide: bool,
    },
    Bl {
       target: usize,
@@ -277,6 +303,24 @@ pub fn decode(word: u32, pc: usize) -> Insn {
             wide,
          }
       },
+      // ldr (register offset), integer registers.
+      _ if word & 0x3FE0_0C00 == 0x3860_0800 => {
+         Insn::LoadReg {
+            rt: rd,
+            rn,
+            rm: ((word >> 16) & 0x1F) as Reg,
+            size: 1 << (word >> 30),
+         }
+      },
+      // bic rd, rn, rm (no shift).
+      _ if word & 0x7FE0_FC00 == 0x0A20_0000 => {
+         Insn::Bic {
+            rd,
+            rn,
+            rm: ((word >> 16) & 0x1F) as Reg,
+            wide,
+         }
+      },
       // orr rd, zr, rm (no shift).
       _ if word & 0x7FE0_FFE0 == 0x2A00_03E0 => {
          Insn::MovReg {
@@ -290,6 +334,15 @@ pub fn decode(word: u32, pc: usize) -> Insn {
          Insn::Cset {
             rd,
             cond: (((word >> 12) & 0xF) ^ 1) as u8,
+         }
+      },
+      _ if word & 0x7FE0_0C00 == 0x1A80_0400 => {
+         Insn::Csinc {
+            rd,
+            rn,
+            rm: ((word >> 16) & 0x1F) as Reg,
+            cond: ((word >> 12) & 0xF) as u8,
+            wide,
          }
       },
       _ if word & 0xFC00_0000 == 0x9400_0000 => {
@@ -434,6 +487,10 @@ fn format_insn(word: u32, pc: usize) -> String {
          let (suffix, wide) = width(size);
          format!("str{suffix} {}, [{}, #{offset:#x}]", x(rt, wide), sp(rn))
       },
+      Insn::LoadReg { rt, rn, rm, size } => {
+         let (suffix, wide) = width(size);
+         format!("ldr{suffix} {}, [{}, {}]", x(rt, wide), sp(rn), x(rm, true))
+      },
       Insn::LdAdd { rs, rt, rn, size } => {
          let (suffix, wide) = width(size);
          format!("ldadd{suffix} {}, {}, [{}]", x(rs, wide), x(rt, wide), sp(rn))
@@ -446,8 +503,26 @@ fn format_insn(word: u32, pc: usize) -> String {
          wide,
       } => format!("movk {}, #{imm:#x}, lsl #{shift}", x(rd, wide)),
       Insn::MovN { rd, imm, wide } => format!("movn {}, #{imm:#x}", x(rd, wide)),
+      Insn::Bic { rd, rn, rm, wide } => {
+         format!("bic {}, {}, {}", x(rd, wide), x(rn, wide), x(rm, wide))
+      },
       Insn::MovReg { rd, rm, wide } => format!("mov {}, {}", x(rd, wide), x(rm, wide)),
       Insn::Cset { rd, cond } => format!("cset {}, {}", x(rd, false), cond_name(cond)),
+      Insn::Csinc {
+         rd,
+         rn,
+         rm,
+         cond,
+         wide,
+      } => {
+         format!(
+            "csinc {}, {}, {}, {}",
+            x(rd, wide),
+            x(rn, wide),
+            x(rm, wide),
+            cond_name(cond)
+         )
+      },
       Insn::Bl { target } => format!("bl {target:#x}"),
       Insn::B { target } => format!("b {target:#x}"),
       Insn::BCond { cond, target } => format!("b.{} {target:#x}", cond_name(cond)),
@@ -494,13 +569,6 @@ const PAIR_REACH: usize = 12;
 /// Words each worker thread scans when building the reference index.
 const CHUNK_WORDS: usize = 1 << 21;
 
-/// Frees the cached arm64 reference index once startup locators have finished.
-pub fn release_ref_index() {
-   *REF_INDEX
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-}
-
 struct RefIndex {
    base:       usize,
    exec_bytes: usize,
@@ -536,8 +604,7 @@ fn with_index<T>(image: &Image<'_>, f: impl FnOnce(&RefIndex) -> T) -> Option<T>
       .as_ref()
       .is_some_and(|idx| idx.base == base && idx.exec_bytes == exec_bytes);
    if !matches {
-      let mut refs = build_ref_index(image, base, max_end)?;
-      refs.sort_unstable();
+      let refs = build_ref_index(image, base, max_end)?;
       *guard = Some(RefIndex {
          base,
          exec_bytes,
@@ -625,6 +692,9 @@ fn veneer_target(image: &Image<'_>, target: usize) -> Option<usize> {
    if image.function_starts.is_some() {
       return None;
    }
+   if image.format == Format::Pe {
+      return thunk_target(image, target);
+   }
    let word = u32::from_le_bytes(image.read(target, 4)?.try_into().ok()?);
    match decode(word, target) {
       Insn::B { target: behind } if behind != target => Some(behind),
@@ -632,10 +702,28 @@ fn veneer_target(image: &Image<'_>, target: usize) -> Option<usize> {
    }
 }
 
+/// Where the PE range extension thunk at `target` jumps. The MSVC and lld
+/// linkers put `adrp x16, P; add x16, x16, #lo; br x16` between a `bl` and
+/// a callee past its 128 MB reach.
+#[must_use]
+pub fn thunk_target(image: &Image<'_>, target: usize) -> Option<usize> {
+   let word = |at: usize| Some(u32::from_le_bytes(image.read(at, 4)?.try_into().ok()?));
+   let Insn::Adrp { rd, page } = decode(word(target)?, target) else {
+      return None;
+   };
+   let Insn::AddImm { rd: added, rn, imm } = decode(word(target + 4)?, target + 4) else {
+      return None;
+   };
+   let Insn::Br { rn: branch } = decode(word(target + 8)?, target + 8) else {
+      return None;
+   };
+   (matches!(rd, 16 | 17) && added == rd && rn == rd && branch == rd).then(|| page + imm)
+}
+
 fn build_ref_index(image: &Image<'_>, base: usize, max_end: usize) -> Option<Vec<u64>> {
    let veneer = |target: usize| veneer_target(image, target);
    let veneer: &(dyn Fn(usize) -> Option<usize> + Sync) = &veneer;
-   let mut all = Vec::new();
+   let mut runs = Vec::new();
    for segment in image.segments.iter().filter(|segment| segment.executable) {
       let words = segment.bytes.as_chunks::<4>().0;
       let chunks = words.len().div_ceil(CHUNK_WORDS);
@@ -660,6 +748,7 @@ fn build_ref_index(image: &Image<'_>, base: usize, max_end: usize) -> Option<Vec
                         found.push((u64::from(t_rva) << 32) | u64::from(s_rva));
                      }
                   });
+                  found.sort_unstable();
                   found
                })
             })
@@ -669,14 +758,9 @@ fn build_ref_index(image: &Image<'_>, base: usize, max_end: usize) -> Option<Vec
             .map(|handle| handle.join().ok())
             .collect()
       });
-      let parts = parts?;
-      let total: usize = parts.iter().map(Vec::len).sum();
-      all.reserve(total);
-      for part in parts {
-         all.extend(part);
-      }
+      runs.extend(parts?);
    }
-   Some(all)
+   Some(crate::sorted::join(runs))
 }
 
 /// `(site, target)` for every `adrp` pair (`add` or load) and direct branch in
@@ -816,7 +900,7 @@ pub fn sret_callee(detour: usize, return_arg: Option<u32>) -> Vec<u8> {
 
 /// The argument registers an [`observe_stub`] saves for its observer, as they
 /// were on entry.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(any(target_os = "macos", windows), target_arch = "aarch64"))]
 #[repr(C)]
 pub struct Regs {
    /// `x0` to `x8`, `x8` holding the return slot of a large return.
@@ -826,7 +910,7 @@ pub struct Regs {
    pub v:   [u128; 8],
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(any(target_os = "macos", windows), target_arch = "aarch64"))]
 impl Regs {
    /// The first four integer arguments, `x0` to `x3`.
    #[must_use]
@@ -837,7 +921,7 @@ impl Regs {
 
 /// Called on every entry of an observed function, on the caller's thread,
 /// with the context passed to [`observe`]. It must not unwind.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(any(target_os = "macos", windows), target_arch = "aarch64"))]
 pub type Observer = extern "C" fn(ctx: usize, regs: &Regs);
 
 /// Code that saves `x0` to `x8`, `x30` and `q0` to `q7` as a `Regs`, calls
@@ -895,7 +979,7 @@ pub fn observe_stub(observer: usize, ctx: usize, slot: usize) -> Vec<u8> {
 /// # Safety
 ///
 /// `addr` starts a function.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(any(target_os = "macos", windows), target_arch = "aarch64"))]
 pub unsafe fn observe(
    image: &Image<'static>,
    addr: usize,

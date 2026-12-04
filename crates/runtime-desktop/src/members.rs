@@ -3,7 +3,7 @@
 //! (`phoenix.ui.addMessageHeaderDecoration`, drawn by [`crate::headers`]).
 //!
 //! In the member list's row renderer, the function formatting `member-{}-{}`
-//! found by [`desktop::member_row`], the calls adding the member's name to its
+//! found by [`rows::member_row`], the calls adding the member's name to its
 //! row are pointed at a detour that adds plugin decorations right after it.
 
 use std::{
@@ -13,6 +13,7 @@ use std::{
       OnceLock,
       RwLock,
       atomic::{
+         AtomicBool,
          AtomicUsize,
          Ordering,
       },
@@ -21,12 +22,23 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_sigs::desktop;
+use phoenix_runtime::Decoration;
+use phoenix_sigs::locate::{
+   Frame,
+   rows::{
+      self,
+      DmRow,
+      MemberName,
+      MemberRow,
+      Recipient,
+   },
+};
 
 use crate::{
    accessories::{
       RenderedAccessory,
       invalidate_discord_windows,
+      render_now,
    },
    cache::{
       BoundedCache,
@@ -38,8 +50,11 @@ use crate::{
 /// `Div::child` by value, as the name row adds the name: `(sret, div, &name)`.
 type NameChildFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void;
 
+#[derive(PartialEq, Eq)]
 enum CacheEntry {
    Pending,
+   /// What JS plugins drew, shown while the worker asks wasm decorators.
+   Partial(Vec<RenderedAccessory>),
    Ready(Vec<RenderedAccessory>),
 }
 
@@ -59,6 +74,28 @@ pub enum Place {
 }
 
 impl Place {
+   /// The wasm decorations drawn here, and whether each goes at the row's end.
+   const fn wasm(self) -> &'static [(Decoration, bool)] {
+      match self {
+         Self::Members => &[(Decoration::MemberName, false)],
+         Self::Headers => &[(Decoration::AuthorName, false)],
+         Self::Channels => &[(Decoration::ChannelStart, false), (Decoration::ChannelEnd, true)],
+      }
+   }
+
+   /// The place wasm decorations at `decoration` draw in.
+   pub const fn of(decoration: Decoration) -> Option<Self> {
+      match decoration {
+         Decoration::MemberName => Some(Self::Members),
+         Decoration::AuthorName => Some(Self::Headers),
+         Decoration::ChannelStart | Decoration::ChannelEnd => Some(Self::Channels),
+         Decoration::MessageContent
+         | Decoration::MessageHeader
+         | Decoration::ServerTooltip
+         | Decoration::ProfileSection => None,
+      }
+   }
+
    pub const fn decorations(self) -> &'static Decorations {
       match self {
          Self::Members => &MEMBERS,
@@ -75,6 +112,8 @@ pub struct Decorations {
    active: AtomicUsize,
    cache:  LazyLock<RwLock<BoundedCache<CacheEntry>>>,
    worker: OnceLock<mpsc::Sender<u64>>,
+   /// Whether renders took too long to run inline.
+   slow:   AtomicBool,
 }
 
 pub static MEMBERS: Decorations = Decorations::new(Place::Members);
@@ -88,11 +127,35 @@ impl Decorations {
          active: AtomicUsize::new(0),
          cache: LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_CACHE_ENTRIES))),
          worker: OnceLock::new(),
+         slow: AtomicBool::new(false),
       }
    }
 
    pub fn active(&self) -> bool {
-      self.active.load(Ordering::Relaxed) > 0
+      self.active.load(Ordering::Relaxed) > 0 || self.wasm_active()
+   }
+
+   fn wasm_active(&self) -> bool {
+      self
+         .place
+         .wasm()
+         .iter()
+         .any(|&(decoration, _)| phoenix_runtime::wasm_decorates(decoration))
+   }
+
+   /// Forgets what was drawn for `id`, or for every item, so wasm decorators
+   /// are asked again.
+   pub fn redecorate(&'static self, id: Option<u64>) {
+      if self.active() {
+         self.ensure_worker();
+      }
+      if let Ok(mut map) = self.cache.write() {
+         match id {
+            Some(id) => map.remove(id),
+            None => map.clear(),
+         }
+      }
+      self.redraw();
    }
 
    pub fn set_active_count(&'static self, count: usize) {
@@ -103,6 +166,7 @@ impl Decorations {
    }
 
    pub fn clear_cache(&self) {
+      self.slow.store(false, Ordering::Relaxed);
       if let Ok(mut map) = self.cache.write() {
          map.clear();
       }
@@ -110,16 +174,32 @@ impl Decorations {
 
    /// Stores what the decorations drew for `user_id` (a channel id for
    /// [`Place::Channels`]) and repaints when it changed.
-   pub fn set_rendered(&self, user_id: u64, mut items: Vec<RenderedAccessory>) {
-      items.sort_by_key(|a| a.priority);
-      let changed = self.cache.write().is_ok_and(|mut map| {
-         let same = matches!(map.get(user_id), Some(CacheEntry::Ready(old)) if *old == items);
-         map.insert(user_id, CacheEntry::Ready(items));
-         !same
-      });
-      if changed {
+   pub fn set_rendered(&'static self, user_id: u64, items: Vec<RenderedAccessory>) {
+      if self.store_js(user_id, items) {
          self.redraw();
       }
+   }
+
+   /// Caches what JS plugins drew for `user_id`, as `Partial` for the worker
+   /// to add wasm decorations to while any are active. Tells whether the
+   /// entry changed.
+   fn store_js(&'static self, user_id: u64, mut items: Vec<RenderedAccessory>) -> bool {
+      items.sort_by_key(|a| a.priority);
+      let wasm_after = self.wasm_active();
+      let entry = if wasm_after {
+         CacheEntry::Partial(items)
+      } else {
+         CacheEntry::Ready(items)
+      };
+      let changed = self.cache.write().is_ok_and(|mut map| {
+         let same = map.get(user_id) == Some(&entry);
+         map.insert(user_id, entry);
+         !same
+      });
+      if wasm_after {
+         let _ = self.ensure_worker().send(user_id);
+      }
+      changed
    }
 
    /// Repaints for a change, which for channels can wait on the frames the
@@ -144,31 +224,51 @@ impl Decorations {
             .name(name.to_owned())
             .spawn(move || {
                while let Ok(id) = rx.recv() {
+                  let mut any_drawn = false;
                   for uid in batch(id, &rx) {
-                     if self.active.load(Ordering::Acquire) == 0 {
+                     if !self.active() {
                         break;
                      }
-                     let Some(revision) = self.cache.read().ok().and_then(|map| {
-                        if matches!(map.get(uid), Some(CacheEntry::Pending)) {
-                           map.revision(uid)
-                        } else {
-                           None
-                        }
+                     let Some((revision, partial)) = self.cache.read().ok().and_then(|map| {
+                        let partial = match map.get(uid)? {
+                           CacheEntry::Pending => false,
+                           CacheEntry::Partial(_) => true,
+                           CacheEntry::Ready(_) => return None,
+                        };
+                        Some((map.revision(uid)?, partial))
                      }) else {
                         continue;
                      };
-                     let mut items = phoenix_runtime::engine().map_or_default(|engine| {
-                        crate::js::ui::render_decorations(&engine, self.place, uid)
-                     });
-                     items.sort_by_key(|a| a.priority);
+                     let mut items = if partial {
+                        Vec::new()
+                     } else {
+                        phoenix_runtime::engine().map_or_default(|engine| {
+                           crate::js::ui::render_decorations(&engine, self.place, uid)
+                        })
+                     };
+                     for &(decoration, end) in self.place.wasm() {
+                        items.extend(
+                           phoenix_runtime::wasm_decorate(decoration, uid)
+                              .into_iter()
+                              .map(|rendered| RenderedAccessory::from_wasm(&rendered, end)),
+                        );
+                     }
                      let drawn = !items.is_empty();
                      let published = self.cache.write().is_ok_and(|mut map| {
+                        let mut items = match map.get(uid) {
+                           Some(CacheEntry::Partial(js)) => {
+                              js.iter().cloned().chain(items).collect()
+                           },
+                           _ => items,
+                        };
+                        items.sort_by_key(|a| a.priority);
                         map.replace_at(uid, revision, CacheEntry::Ready(items))
                            .is_some()
                      });
-                     if published && drawn {
-                        self.redraw();
-                     }
+                     any_drawn |= published && drawn;
+                  }
+                  if any_drawn {
+                     self.redraw();
                   }
                }
             });
@@ -182,7 +282,9 @@ impl Decorations {
          && let Some(entry) = map.get(user_id)
       {
          return match entry {
-            CacheEntry::Ready(items) if !items.is_empty() => Some(items.clone()),
+            CacheEntry::Ready(items) | CacheEntry::Partial(items) if !items.is_empty() => {
+               Some(items.clone())
+            },
             _ => None,
          };
       }
@@ -193,10 +295,18 @@ impl Decorations {
          map.insert(user_id, CacheEntry::Pending);
          true
       });
-      if queue {
-         let _ = self.ensure_worker().send(user_id);
+      if !queue {
+         return None;
       }
-      None
+      let Some(mut items) = render_now(&self.slow, |engine| {
+         crate::js::ui::render_decorations(engine, self.place, user_id)
+      }) else {
+         let _ = self.ensure_worker().send(user_id);
+         return None;
+      };
+      items.sort_by_key(|a| a.priority);
+      self.store_js(user_id, items.clone());
+      (!items.is_empty()).then_some(items)
    }
 }
 
@@ -209,24 +319,53 @@ static ENV_USER_ID: AtomicUsize = AtomicUsize::new(0);
 
 /// Locates the member row and hooks the calls adding its name, from
 /// `DllMain`.
-pub fn install(image: &Image<'static>) {
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    if !gpui::supports_accessories() {
       log::warn!("desktop members: GPUI text/push primitives unavailable, skipping");
       return;
    }
    // Without it, decorations show their text instead of icons.
-   gpui::locate_svg(image);
-   if !crate::X86_CODE {
+   gpui::locate_svg(ix);
+   let member = crate::located::get("rows::member_row", || rows::member_row(ix));
+   let dm = crate::located::DM_ROW.get(ix);
+   match member {
+      Ok(MemberRow {
+         env,
+         name:
+            MemberName::Calls {
+               sites,
+               frame,
+               closure_slot,
+            },
+         ..
+      }) => install_name(image, &sites, frame, closure_slot, env),
       #[cfg(arm64_desktop)]
-      arm64::install(image);
-      return;
-   }
-   match crate::located::get("desktop::member_row", || desktop::member_row(image)) {
-      Ok(row) => install_name(image, &row.name),
+      Ok(MemberRow {
+         env,
+         name: MemberName::Closure(closure),
+         ..
+      }) => arm64::install_member(image, closure, env),
+      #[cfg(not(arm64_desktop))]
+      Ok(_) => log::warn!("desktop members: the member row hooks no name calls, skipping"),
       Err(err) => log::warn!("desktop members: {err}, skipping"),
    }
-   match crate::located::get("desktop::dm_row", || desktop::dm_row(image)) {
-      Ok(row) => install_dm(image, &row),
+   match dm {
+      Ok(DmRow {
+         site,
+         some,
+         user,
+         recipient: Recipient::Frame(frame),
+         ..
+      }) => install_dm(image, site, frame, some, user),
+      #[cfg(arm64_desktop)]
+      Ok(
+         row @ DmRow {
+            recipient: Recipient::Props { child },
+            ..
+         },
+      ) => arm64::install_dm(image, &row, child),
+      #[cfg(not(arm64_desktop))]
+      Ok(_) => log::warn!("desktop members: the DM row hooks no name call, skipping the DM list"),
       Err(err) => log::warn!("desktop members: {err}, skipping the DM list"),
    }
 }
@@ -245,19 +384,19 @@ static DM_USER: AtomicUsize = AtomicUsize::new(0);
 /// Points the call adding the recipient's name to a DM row at
 /// [`dm_child_detour`], so member decorations follow the name there too, as
 /// Vencord's member list setting covers the DM list.
-fn install_dm(image: &Image<'static>, row: &desktop::DmRow) {
-   let Some(target) = callee_at(image, row.site) else {
+fn install_dm(image: &Image<'static>, site: usize, frame: Frame, some: usize, user: usize) {
+   let Some(target) = callee_at(image, site) else {
       return;
    };
-   DM_SOME.store(row.some, Ordering::Release);
-   DM_USER.store(row.user, Ordering::Release);
+   DM_SOME.store(some, Ordering::Release);
+   DM_USER.store(user, Ordering::Release);
    // SAFETY: `target` is the call's own `Div::child`, stored before the call
    // can reach the detour.
    let _ = ORIG_DM_CHILD.set(unsafe { std::mem::transmute::<usize, NameChildFn>(target) });
-   let frame = row.frame.island(phoenix_hook::x86::Abi::of(image).arg(3));
+   let island = frame.island(phoenix_hook::x86::Abi::of(image).arg(3));
    // SAFETY: as in `install_name`.
-   match unsafe { image.hook_call(row.site, &frame, dm_child_detour as *const () as usize) } {
-      Ok(_) => log::info!("desktop members: hooked the DM name @ {:#x}", row.site),
+   match unsafe { image.hook_call(site, &island, dm_child_detour as *const () as usize) } {
+      Ok(_) => log::info!("desktop members: hooked the DM name @ {site:#x}"),
       Err(err) => log::warn!("desktop members: DM name hook failed: {err}"),
    }
 }
@@ -302,11 +441,17 @@ const DM_LEAD: f32 = 4.0;
 /// [`name_child_detour`], so decorations follow the name inside that row. The
 /// islands hand the detour the row function's frame or the closure's
 /// environment, which leads to the user id.
-fn install_name(image: &Image<'static>, name: &desktop::MemberName) {
-   CLOSURE_SLOT.store(name.closure_slot.unwrap_or(ENV_IS_FRAME), Ordering::Release);
-   ENV_USER_ID.store(name.env, Ordering::Release);
-   let frame = name.frame.island(phoenix_hook::x86::Abi::of(image).arg(3));
-   for &site in &name.sites {
+fn install_name(
+   image: &Image<'static>,
+   sites: &[usize],
+   frame: Frame,
+   closure_slot: Option<usize>,
+   env: usize,
+) {
+   CLOSURE_SLOT.store(closure_slot.unwrap_or(ENV_IS_FRAME), Ordering::Release);
+   ENV_USER_ID.store(env, Ordering::Release);
+   let island = frame.island(phoenix_hook::x86::Abi::of(image).arg(3));
+   for &site in sites {
       let Some(target) = callee_at(image, site) else {
          continue;
       };
@@ -317,7 +462,7 @@ fn install_name(image: &Image<'static>, name: &desktop::MemberName) {
       // SAFETY: runs from `prepare` before Discord threads execute; the island
       // only sets the fourth argument register, which the three-argument
       // `Div::child` does not read.
-      match unsafe { image.hook_call(site, &frame, name_child_detour as *const () as usize) } {
+      match unsafe { image.hook_call(site, &island, name_child_detour as *const () as usize) } {
          Ok(_) => log::info!("desktop members: hooked the member name @ {site:#x}"),
          Err(err) => log::warn!("desktop members: member name hook failed: {err}"),
       }
@@ -391,6 +536,7 @@ mod arm64 {
    use super::{
       AtomicUsize,
       DM_LEAD,
+      DmRow,
       Image,
       MEMBERS,
       NameChildFn,
@@ -421,42 +567,32 @@ mod arm64 {
       static ACTIVE_DM_USER: Cell<u64> = const { Cell::new(0) };
    }
 
-   /// Hooks the member name closure and the DM row's name child on arm64.
-   pub fn install(image: &Image<'static>) {
-      match phoenix_sigs::macos::member_row(image) {
-         Ok(row) => install_member(image, row),
-         Err(err) => log::warn!("desktop members: {err}, skipping"),
-      }
-      match phoenix_sigs::macos::dm_row(image) {
-         Ok(row) => install_dm(image, row),
-         Err(err) => log::warn!("desktop members: {err}, skipping the DM list"),
-      }
-   }
-
-   fn install_member(image: &Image<'static>, row: phoenix_sigs::macos::MemberRow) {
-      MEMBER_ENV_USER_ID.store(row.env_user_id, Ordering::Release);
+   /// Hooks the member name closure, `(sret, row, env) -> Div`, reading the
+   /// user id behind `[env+env_user_id]`.
+   pub fn install_member(image: &Image<'static>, closure: usize, env_user_id: usize) {
+      MEMBER_ENV_USER_ID.store(env_user_id, Ordering::Release);
       // SAFETY: called from `prepare` before Discord threads run;
       // `member_name_detour` matches the closure's x86-style sret ABI.
       if let Some(orig) = unsafe {
          crate::hook_sret::<NameChildFn>(
             image,
-            row.name_closure,
+            closure,
             member_name_detour as *const () as usize,
             "desktop members: member name hook failed",
          )
       } {
          let _ = ORIG_MEMBER_NAME.set(orig);
          log::info!(
-            "desktop members: hooked member name closure @ {:#x} (env +{:#x})",
-            row.name_closure,
-            row.env_user_id
+            "desktop members: hooked member name closure @ {closure:#x} (env +{env_user_id:#x})"
          );
       }
    }
 
-   fn install_dm(image: &Image<'static>, row: phoenix_sigs::macos::DmRow) {
-      DM_PROPS_SOME.store(row.props_some, Ordering::Release);
-      DM_PROPS_USER.store(row.props_user, Ordering::Release);
+   /// Hooks the DM row and its `Div::child::<AnyElement>` (`child`), which
+   /// decorates only the call adding the name box.
+   pub fn install_dm(image: &Image<'static>, row: &DmRow, child: usize) {
+      DM_PROPS_SOME.store(row.some, Ordering::Release);
+      DM_PROPS_USER.store(row.user, Ordering::Release);
       DM_NAME_RETURN.store(row.site + 4, Ordering::Release);
       // SAFETY: called from `prepare` before Discord threads run; each detour
       // matches its target's x86-style sret ABI, `div_child_any_detour` with
@@ -471,11 +607,7 @@ mod arm64 {
             return;
          };
          let _ = ORIG_DM_ROW.set(orig_row);
-         match image.hook_sret_entry(
-            row.div_child_any,
-            div_child_any_detour as *const () as usize,
-            Some(3),
-         ) {
+         match image.hook_sret_entry(child, div_child_any_detour as *const () as usize, Some(3)) {
             Ok(orig) => {
                let _ = ORIG_DIV_CHILD_ANY.set(std::mem::transmute::<usize, NameChildFn>(orig));
                true
@@ -488,10 +620,9 @@ mod arm64 {
       };
       if hooked {
          log::info!(
-            "desktop members: hooked DM row @ {:#x} (name @ {:#x}, child {:#x})",
+            "desktop members: hooked DM row @ {:#x} (name @ {:#x}, child {child:#x})",
             row.func,
-            row.site,
-            row.div_child_any
+            row.site
          );
       }
    }

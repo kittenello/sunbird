@@ -3,7 +3,25 @@ name: ios
 # Discord IPA. iOS's SDK only ships with Xcode, so this runs on macOS.
 on:
   workflow_dispatch:
+    inputs:
+      artifact:
+        description: Build and upload the release dylib, which only the site uses.
+        type: boolean
+        default: true
+      clippy:
+        description: Run clippy before building.
+        type: boolean
+        default: true
   workflow_call:
+    inputs:
+      artifact:
+        description: Build and upload the release dylib, which only the site uses.
+        type: boolean
+        default: true
+      clippy:
+        description: Run clippy before building.
+        type: boolean
+        default: true
 permissions:
   contents: read
 concurrency:
@@ -11,7 +29,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   loader:
-    runs-on: macos-15
+    runs-on: macos-26
     env:
       IPHONEOS_DEPLOYMENT_TARGET: '18.0'
     steps:
@@ -22,10 +40,17 @@ jobs:
         with:
           targets: aarch64-apple-ios
           components: clippy
-      - run: cargo clippy --release --target aarch64-apple-ios -p phoenix-loader
-      - run: cargo build --release --target aarch64-apple-ios -p phoenix-loader
-      - run: codesign --force --sign - target/aarch64-apple-ios/release/libphoenix.dylib
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - if: inputs.clippy != false
+        run: cargo clippy --release --target aarch64-apple-ios -p phoenix-loader
+      - if: inputs.artifact != false
+        run: cargo build --release --target aarch64-apple-ios -p phoenix-loader
+      - if: inputs.artifact != false
+        run: codesign --force --sign - target/aarch64-apple-ios/release/libphoenix.dylib
+      - if: inputs.artifact != false
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: libphoenix-ios
           path: target/aarch64-apple-ios/release/libphoenix.dylib

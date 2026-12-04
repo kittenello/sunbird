@@ -115,7 +115,8 @@ impl Patches {
          .slots
          .iter()
          .find(|slot| slot.parent == row && slot.kind == SlotKind::Target(Target::Tab))?;
-      let index = self.mirror.kids(row).iter().position(|tab| *tab == node)?;
+      let strip = targets::tab_row(&self.mirror, slot.anchor)?;
+      let index = strip.tabs.iter().position(|tab| *tab == node)?;
       Some((slot.anchor, i32::try_from(index).ok()?))
    }
 
@@ -140,13 +141,13 @@ impl Patches {
             props: vec![(Prop::HEIGHT, Value::F64(*height))],
          });
       }
-      if let Some((tabs, indicator)) = targets::tab_row(&self.mirror, pager) {
+      if let Some(tabs) = targets::tab_row(&self.mirror, pager) {
          out.push(Op::Update {
-            id:    indicator,
+            id:    tabs.indicator,
             props: vec![(HIDDEN, Value::Bool(true))],
          });
-         if let Some(strip) = self.mirror.parent(tabs) {
-            let index = self.mirror.kids(tabs).len() - 1 + at;
+         if let Some(strip) = tabs.strip {
+            let index = tabs.tabs.len() + at;
             out.push(Op::ScrollTo {
                id:    strip,
                value: Value::Obj(vec![
@@ -178,6 +179,8 @@ impl Patches {
       if let Some(index) = index {
          out.push(page_op(pager, usize::try_from(index).unwrap_or_default()));
          out.extend(self.rust_label_colors(pager, usize::try_from(index).ok()));
+      } else {
+         out.extend(self.restore_labels(pager));
       }
       if let Some(height) = self.rust_heights.get(&pager) {
          out.push(Op::Update {
@@ -185,9 +188,9 @@ impl Patches {
             props: vec![(Prop::HEIGHT, height.clone())],
          });
       }
-      if let Some((_, indicator)) = targets::tab_row(&self.mirror, pager) {
+      if let Some(tabs) = targets::tab_row(&self.mirror, pager) {
          out.push(Op::Update {
-            id:    indicator,
+            id:    tabs.indicator,
             props: vec![(HIDDEN, Value::Null)],
          });
       }
@@ -196,29 +199,72 @@ impl Patches {
    }
 
    /// Colors Phoenix's own tab labels on `pager`, `selected` lit, with their
-   /// animation off.
+   /// animation off. A label Phoenix colors in its `worklet` (358200) gets
+   /// its own worklet back once one of its tabs is selected, since only
+   /// Phoenix's animation keeps it in step with its tabs.
    pub fn rust_label_colors(&self, pager: i32, selected: Option<usize>) -> Vec<Op> {
       let (on, off) = self.templates.tab_colors();
-      let Some((row, _)) = targets::tab_row(&self.mirror, pager) else {
-         return Vec::new();
-      };
-      let tabs = self.mirror.kids(row);
-      tabs[..tabs.len().saturating_sub(1)]
-         .iter()
+      self
+         .tab_labels(pager)
+         .into_iter()
          .enumerate()
-         .filter_map(|(index, tab)| {
-            let inner = *self.mirror.kids(*tab).first()?;
-            let text = *self.mirror.kids(inner).first()?;
+         .map(|(index, text)| {
+            if selected.is_some()
+               && let Some(restore) = self.restore_label(text)
+            {
+               return restore;
+            }
             let color = if Some(index) == selected { on } else { off };
-            Some(Op::Update {
+            Op::Update {
                id:    text,
                props: vec![
                   (prop!("worklet"), Value::Null),
                   (Prop::COLOR, Value::I64(color)),
                ],
-            })
+            }
          })
          .collect()
+   }
+
+   /// Gives Phoenix's worklet-colored labels on `pager` their own animation
+   /// back, for when Phoenix selects its tab itself.
+   fn restore_labels(&self, pager: i32) -> Vec<Op> {
+      self
+         .tab_labels(pager)
+         .into_iter()
+         .filter_map(|text| self.restore_label(text))
+         .collect()
+   }
+
+   /// Label `text`'s `worklet` and `color` as Phoenix last sent them: the
+   /// mirror never sees the ones Sunbird sends over them.
+   fn restore_label(&self, text: i32) -> Option<Op> {
+      let props = self.mirror.props(text)?;
+      let worklet =
+         get_prop(props, prop!("worklet")).filter(|worklet| matches!(worklet, Value::Words(_)))?;
+      let mut restore = vec![(prop!("worklet"), worklet.clone())];
+      if let Some(color) = get_prop(props, Prop::COLOR) {
+         restore.push((Prop::COLOR, color.clone()));
+      }
+      Some(Op::Update {
+         id:    text,
+         props: restore,
+      })
+   }
+
+   /// The text of each of Phoenix's tabs on `pager`: `tab > inner > text`, or
+   /// `tab > text` on 358200.
+   fn tab_labels(&self, pager: i32) -> Vec<i32> {
+      targets::tab_row(&self.mirror, pager).map_or_default(|strip| {
+         strip
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+               let first = *self.mirror.kids(*tab).first()?;
+               Some(self.mirror.kids(first).first().copied().unwrap_or(first))
+            })
+            .collect()
+      })
    }
 
    /// Colors the plugin tabs on `pager` and shows the open one's bar.

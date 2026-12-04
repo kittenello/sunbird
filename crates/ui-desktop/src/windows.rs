@@ -1,6 +1,9 @@
 use std::{
    ffi::c_void,
-   path::PathBuf,
+   path::{
+      Path,
+      PathBuf,
+   },
    ptr,
    sync::{
       Mutex,
@@ -15,6 +18,7 @@ use std::{
 };
 
 use crate::{
+   Autostart,
    DesktopHost,
    Error,
    TrayAction,
@@ -182,6 +186,7 @@ unsafe extern "system" {
    fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
    fn LoadIconW(instance: *mut c_void, name: *const u16) -> *mut c_void;
    fn CreateIconIndirect(info: *mut IconInfo) -> *mut c_void;
+   fn CopyIcon(icon: *mut c_void) -> *mut c_void;
    fn DestroyIcon(icon: *mut c_void) -> i32;
    fn CreatePopupMenu() -> *mut c_void;
    fn AppendMenuW(menu: *mut c_void, flags: u32, id: usize, item: *const u16) -> i32;
@@ -301,12 +306,19 @@ fn wide(text: &str) -> Vec<u16> {
 
 fn fill_wide<const N: usize>(dst: &mut [u16; N], text: &str) {
    dst.fill(0);
-   for (slot, unit) in dst
-      .iter_mut()
-      .take(N.saturating_sub(1))
-      .zip(text.encode_utf16())
-   {
-      *slot = unit;
+   let room = N.saturating_sub(1);
+   let mut len = 0;
+   for unit in text.encode_utf16() {
+      if len == room {
+         break;
+      }
+      dst[len] = unit;
+      len += 1;
+   }
+   // A cut between the halves of a surrogate pair leaves a lone high
+   // surrogate, which Win32 reads as a broken character. Drop it instead.
+   if len > 0 && (0xD800..0xDC00).contains(&dst[len - 1]) {
+      dst[len - 1] = 0;
    }
 }
 
@@ -314,6 +326,13 @@ fn os_err(context: &str) -> Error {
    Error::Platform {
       message: format!("{context}: {}", std::io::Error::last_os_error()),
    }
+}
+
+/// A copy of the shared `IDI_APPLICATION` icon, since the tray passes its
+/// icon to `DestroyIcon` and a shared icon must never reach it.
+unsafe fn fallback_icon() -> *mut c_void {
+   // SAFETY: `IDI_APPLICATION` is a system icon that lives for the process.
+   unsafe { CopyIcon(LoadIconW(ptr::null_mut(), IDI_APPLICATION as *const u16)) }
 }
 
 /// Builds a crisp 32×32 ARGB Sunbird amber emblem icon for the system tray.
@@ -349,7 +368,7 @@ unsafe fn create_sunbird_icon() -> *mut c_void {
          0,
       );
       if color.is_null() || bits.is_null() {
-         return LoadIconW(ptr::null_mut(), IDI_APPLICATION as *const u16);
+         return fallback_icon();
       }
       let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (SIZE * SIZE) as usize);
       for y in 0..SIZE {
@@ -386,11 +405,7 @@ unsafe fn create_sunbird_icon() -> *mut c_void {
       if !mask.is_null() {
          DeleteObject(mask);
       }
-      if icon.is_null() {
-         LoadIconW(ptr::null_mut(), IDI_APPLICATION as *const u16)
-      } else {
-         icon
-      }
+      if icon.is_null() { fallback_icon() } else { icon }
    }
 }
 
@@ -502,6 +517,12 @@ fn run_tray_loop() {
       }
 
       let icon = create_sunbird_icon();
+      if icon.is_null() {
+         log::warn!("tray: could not create or copy a system icon");
+         *tray() = Tray::Gone;
+         DestroyWindow(hwnd);
+         return;
+      }
       if !add_tray_icon(hwnd, icon) {
          log::warn!("tray: Shell_NotifyIconW(NIM_ADD) failed");
          *tray() = Tray::Gone;
@@ -898,6 +919,20 @@ unsafe extern "system" {
    fn RegCloseKey(key: isize) -> i32;
 }
 
+/// `launcher` quoted and followed by `args`, as a Run value. UTF-16 keeps a
+/// name that is not valid Unicode intact, and file names cannot hold `"`.
+fn run_command(launcher: &Path, args: &str) -> Vec<u16> {
+   use std::os::windows::ffi::OsStrExt as _;
+
+   let quote = u16::from(b'"');
+   std::iter::once(quote)
+      .chain(launcher.as_os_str().encode_wide())
+      .chain([quote])
+      .chain(args.encode_utf16())
+      .chain([0])
+      .collect()
+}
+
 /// `%LOCALAPPDATA%\Sunbird\sunbird.exe`, or the launcher that started this
 /// Discord when it is an installed `sunbird.exe`.
 fn launcher() -> Option<PathBuf> {
@@ -917,13 +952,13 @@ fn launcher() -> Option<PathBuf> {
    })
 }
 
-fn set_autostart(enabled: bool) -> Result<(), Error> {
-   let command = if enabled {
-      Some(format!("\"{}\"", installed_launcher()?.display()))
-   } else {
-      None
+fn set_autostart(mode: Autostart) -> Result<(), Error> {
+   let command = match mode {
+      Autostart::Disabled => None,
+      Autostart::Normal => Some(run_command(&installed_launcher()?, "")),
+      Autostart::Minimized => Some(run_command(&installed_launcher()?, " -- --start-minimized")),
    };
-   write_value(RUN_KEY, RUN_VALUE, command.as_deref())
+   write_units(RUN_KEY, RUN_VALUE, command.as_deref())
 }
 
 /// Keeps `discord://` links on the launcher. Discord registers its own exe
@@ -1022,9 +1057,16 @@ fn installed_launcher() -> Result<PathBuf, Error> {
 /// Sets `name` under `HKEY_CURRENT_USER\{sub_key}` to `value`, or deletes it
 /// for `None`. An empty `name` is the key's default value.
 fn write_value(sub_key: &str, name: &str, value: Option<&str>) -> Result<(), Error> {
+   let value = value.map(wide);
+   write_units(sub_key, name, value.as_deref())
+}
+
+/// Sets `name` under `HKEY_CURRENT_USER\{sub_key}` to the UTF-16 `value`,
+/// including its terminator, or deletes it for `None`.
+fn write_units(sub_key: &str, name: &str, value: Option<&[u16]>) -> Result<(), Error> {
    let key = open_key(sub_key, KEY_SET_VALUE)?;
    let name = wide(name);
-   let result = value.map(wide).map_or_else(
+   let result = value.map_or_else(
       || {
          // SAFETY: `key` is open for setting values and `name` is
          // NUL-terminated.
@@ -1036,7 +1078,7 @@ fn write_value(sub_key: &str, name: &str, value: Option<&str>) -> Result<(), Err
          }
       },
       |value| {
-         let len = u32::try_from(size_of_val(value.as_slice())).unwrap_or(u32::MAX);
+         let len = u32::try_from(size_of_val(value)).unwrap_or(u32::MAX);
          // SAFETY: `key` is open for setting values and `value` is a
          // NUL-terminated UTF-16 string of `len` bytes.
          let set =
@@ -1099,8 +1141,8 @@ impl DesktopHost for Host {
       launcher()
    }
 
-   fn set_autostart(enabled: bool) -> Result<(), Error> {
-      set_autostart(enabled)
+   fn set_autostart(mode: Autostart) -> Result<(), Error> {
+      set_autostart(mode)
    }
 
    fn claim_links() -> Result<(), Error> {

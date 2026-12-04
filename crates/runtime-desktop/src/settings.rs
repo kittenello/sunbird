@@ -1,14 +1,14 @@
 //! Desktop Phoenix's User Settings: Discord's own **Phoenix** page shown, and a
-//! native **Sunbird** entry under the sidebar that opens Sunbird's GPUI page.
+//! native **Sunbird Settings** category whose rows open Sunbird's GPUI pages.
 //!
 //! All patches are build-independent anchor lookups run from [`crate::prepare`]
 //! before Discord's threads:
 //! 1. `is_page_visible`'s range guard (`pages 9..=24`) is lowered to `9..=23`,
 //!    so page 24 (`Other -> Phoenix`) falls through to `return true` and shows
 //!    with Discord's own label and content.
-//! 2. The sidebar's entry push gets a native **Sunbird** row, built by Log
-//!    Out's own constructor and pushed right before Log Out (so under Phoenix),
-//!    and `host::section` (the one loader of `account-loading`) draws
+//! 2. The sidebar's entry push gets a **Sunbird Settings** category with native
+//!    rows built by Log Out's constructor, inserted after Experience, and
+//!    `host::section` (the one loader of `account-loading`) draws
 //!    [`gpui::render_sunbird_page`] instead of the active page while Sunbird is
 //!    open.
 //! 3. Discord's page-changed handler, which the page setters a sidebar row runs
@@ -24,7 +24,11 @@
 //! taking page 24 over, relabeled `Sunbird` in place.
 
 use std::{
-   ffi::c_void,
+   cell::Cell,
+   ffi::{
+      CStr,
+      c_void,
+   },
    ptr,
    sync::{
       OnceLock,
@@ -48,7 +52,9 @@ use crate::gpui::{
    self,
    RawAnyElement,
    RcFnVtbl,
+   Scratch,
    SharedString,
+   Tab,
 };
 
 /// The last flag-gated settings page, `Other -> Phoenix` (`24`, from `sub #9;
@@ -58,6 +64,10 @@ const PHOENIX_PAGE: u8 = 24;
 /// The largest sidebar entry and click closure Sunbird's row is built in.
 const MAX_ENTRY: usize = 0x200;
 const MAX_CLOSURE: usize = 0x40;
+
+/// The Sunbird category's key and label in the sidebar.
+const SECTION_KEY: &CStr = c"SUNBIRD_SETTINGS_SECTION";
+const SECTION_TEXT: &CStr = c"Sunbird Settings";
 
 /// `host::section` and the sidebar render share this shape.
 type RenderFn = unsafe extern "C" fn(
@@ -98,14 +108,10 @@ struct Untranslated {
    zero: usize,
 }
 
-/// The settings header's render on macOS, see
-/// [`locate::SettingsTitle::header`].
-type HeaderFn = unsafe extern "C" fn(
-   sret: *mut c_void,
-   state: *mut c_void,
-   arg1: usize,
-   arg2: usize,
-) -> *mut c_void;
+/// The settings header's render on arm64, see
+/// [`locate::SettingsTitle::header`]. It reads up to four arguments, so the
+/// detour forwards four, or the render gets whatever the detour left in `x3`.
+type HeaderFn = unsafe extern "C" fn(*mut c_void, usize, usize, usize, usize) -> *mut c_void;
 
 /// What names the active page in the pane's title while Sunbird is open.
 struct Title {
@@ -173,6 +179,40 @@ struct Rows {
    /// Sunbird's click with the layout of Log Out's closure, so Discord frees
    /// the box Log Out's constructor makes.
    click:        RcFnVtbl,
+   group:        Option<Group>,
+}
+
+/// The category constructor takes a kind and an untranslated label descriptor.
+#[repr(C)]
+struct Heading {
+   kind:     usize,
+   key:      *const u8,
+   key_len:  usize,
+   text:     *const u8,
+   text_len: usize,
+   hash:     u64,
+}
+
+type HeadingFn = unsafe extern "C" fn(*mut u8, *const Heading) -> *mut u8;
+static ORIG_HEADING: OnceLock<HeadingFn> = OnceLock::new();
+
+thread_local! {
+   // Category constructors run just before their entries are pushed.
+   static AFTER_EXPERIENCE: Cell<bool> = const { Cell::new(false) };
+   static NEXT_CATEGORY: Cell<*mut u8> = const { Cell::new(ptr::null_mut()) };
+}
+
+struct Group {
+   heading:   HeadingFn,
+   after:     usize,
+   kind:      usize,
+   separator: u32,
+   icons:     [u16; 4],
+   clicks:    [RcFnVtbl; 4],
+}
+
+pub fn has_sidebar_pages() -> bool {
+   MODE.get() == Some(&Mode::Entry) && ROWS.get().is_some_and(|rows| rows.group.is_some())
 }
 
 /// How Sunbird reaches its page on this build.
@@ -201,6 +241,8 @@ static SELECTED_CALL: OnceLock<SelectedCall> = OnceLock::new();
 static ROWS: OnceLock<Rows> = OnceLock::new();
 static ORIG_PAGE_CHANGED: OnceLock<PageChangedFn> = OnceLock::new();
 static PAGE_OFFSET: AtomicUsize = AtomicUsize::new(0);
+/// [`locate::SettingsTitle::state_arg`].
+static HEADER_STATE_ARG: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether [`install`] hooked the section render that draws Sunbird's page.
 pub fn hooked() -> bool {
@@ -211,7 +253,7 @@ pub fn hooked() -> bool {
 /// page 24 over where the entry can't be added.
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    patch_page_visibility(image, ix);
-   if !gpui::locate(image, ix) {
+   if !gpui::locate(ix) {
       return;
    }
    let Some(page_offset) = hook_section(
@@ -286,7 +328,7 @@ fn patch_page_visibility(image: &Image<'static>, ix: &crate::located::LazyIndex<
             );
             continue;
          };
-         let lowered = phoenix_sigs::macos::lowered_guard(cmp).to_le_bytes();
+         let lowered = locate::VisibilityGuard::lowered(cmp).to_le_bytes();
          // SAFETY: one-instruction patch from `prepare`, before Discord's
          // threads run.
          unsafe { image.write_code(guard.cmp, &lowered) }
@@ -319,6 +361,45 @@ fn hook_section(image: &Image<'static>, section: Found<locate::Section>) -> Opti
       section.page_offset
    );
    Some(section.page_offset)
+}
+
+fn sidebar_group(
+   image: &Image<'static>,
+   ix: &crate::located::LazyIndex<'_>,
+   rows: &locate::SidebarRows,
+   size: usize,
+   align: usize,
+) -> Option<Group> {
+   let group = found(crate::located::get(
+      "locate::settings_sidebar_group",
+      || locate::settings_sidebar_group(ix, rows),
+   ))?;
+   found(ix.hookable(group.heading))?;
+   // SAFETY: preparation precedes Discord's threads; the detour matches the
+   // category constructor's return-slot ABI.
+   let heading = unsafe {
+      crate::hook_sret::<HeadingFn>(
+         image,
+         group.heading,
+         heading_detour as *const () as usize,
+         "desktop settings: category hook failed",
+      )
+   }?;
+   let _ = ORIG_HEADING.set(heading);
+   let callbacks = [
+      page_clicked::<0> as *const c_void,
+      page_clicked::<1> as *const c_void,
+      page_clicked::<2> as *const c_void,
+      page_clicked::<3> as *const c_void,
+   ];
+   Some(Group {
+      heading,
+      after: group.after,
+      kind: group.kind,
+      separator: group.separator,
+      icons: group.icons,
+      clicks: callbacks.map(|callback| RcFnVtbl::sized(callback, size, align)),
+   })
 }
 
 /// Hooks the page-changed handler, then the sidebar's entry push. The
@@ -360,26 +441,20 @@ fn install_entry(
    let (Some(_), Some(_), Some(row)) = (
       found(ix.hookable(rows.push)),
       found(ix.hookable(changed)),
-      found(crate::modal::sret_wrap(rows.row).map_err(str::to_owned)),
+      found(crate::sret_wrap(rows.row).map_err(str::to_owned)),
    ) else {
       return false;
    };
+   let group = sidebar_group(image, ix, &rows, size, align);
    let _ = ROWS.set(Rows {
       // SAFETY: the constructor the locator decoded, called with its out
       // pointer first as `RowFn` has it.
-      row:          unsafe { std::mem::transmute::<usize, RowFn>(row) },
+      row: unsafe { std::mem::transmute::<usize, RowFn>(row) },
       click_vtable: rows.click_vtable,
       click_offset: rows.click_offset,
-      icon:         rows.gear,
-      click:        RcFnVtbl {
-         drop_in_place: ptr::null(),
-         size,
-         align,
-         call_once: entry_clicked as *const c_void,
-         call_mut: entry_clicked as *const c_void,
-         call: entry_clicked as *const c_void,
-         extra: ptr::null(),
-      },
+      icon: rows.gear,
+      click: RcFnVtbl::sized(entry_clicked as *const c_void, size, align),
+      group,
    });
    // SAFETY: runs from `prepare` before Discord's threads; the detour has the
    // handler's `fn(state, cx)` ABI.
@@ -431,8 +506,7 @@ fn hook_title(
    })) else {
       return false;
    };
-   let Some(translate) = found(crate::modal::sret_wrap(title.translate).map_err(str::to_owned))
-   else {
+   let Some(translate) = found(crate::sret_wrap(title.translate).map_err(str::to_owned)) else {
       return false;
    };
    // SAFETY: the translate the locator decoded, called with its return slot
@@ -440,12 +514,15 @@ fn hook_title(
    let translate = unsafe { std::mem::transmute::<usize, TranslateFn>(translate) };
    let name = if let Isa::X86_64 { .. } = Isa::HOST {
       // SAFETY: runs from `prepare` before Discord's threads; the detour has
-      // the page-name function's ABI.
-      unsafe { image.hook_call(title.call, &[], title_call_detour as *const () as usize) }
-         .map_err(|err| log::warn!("desktop settings: title call hook failed: {err}"))
-         .ok()
-         // SAFETY: the call's target is the page-name function.
-         .map(|name| unsafe { std::mem::transmute::<usize, NameFn>(name) })
+      // the page-name function's ABI, and the call's target is that function.
+      unsafe {
+         crate::hook_call::<NameFn>(
+            image,
+            title.call,
+            title_call_detour as *const () as usize,
+            "desktop settings: title call hook failed",
+         )
+      }
    } else {
       hook_header(image, ix, &title)
    };
@@ -480,26 +557,37 @@ fn hook_header(
          "desktop settings: header hook failed",
       )
    }?;
+   HEADER_STATE_ARG.store(title.state_arg, Ordering::Release);
    let _ = ORIG_HEADER.set(header);
    Some(name)
 }
 
 /// Sunbird's name, as Discord's own page names are built.
 fn sunbird_title(sret: *mut c_void, title: &Title) -> *mut c_void {
-   const KEY: &str = "SUNBIRD";
-   const NAME: &str = "Sunbird";
-   /// No translation has it, so translate falls back to [`NAME`].
+   // No translation has these keys, so the title falls back to its English
+   // name.
    const HASH: u64 = 0x5355_4E42_4952_4400;
+   let tab = gpui::selected_tab();
+   let key = tab.id();
+   let name = tab.title();
 
    let default = Untranslated {
-      text: NAME.as_ptr(),
-      len:  NAME.len(),
+      text: name.as_ptr(),
+      len:  name.len(),
       one:  1,
       zero: 0,
    };
    // SAFETY: `sret` is the caller's slot for a page's name, which translate
    // fills with the same type; the key and default are static.
-   unsafe { (title.translate)(sret, KEY.as_ptr(), KEY.len(), HASH, &raw const default) }
+   unsafe {
+      (title.translate)(
+         sret,
+         key.as_ptr(),
+         key.len(),
+         HASH + tab as u64,
+         &raw const default,
+      )
+   }
 }
 
 /// The header's call of the page-name function for its title.
@@ -528,21 +616,25 @@ unsafe extern "C" fn name_detour(sret: *mut c_void, page: u8) -> *mut c_void {
 
 unsafe extern "C" fn header_detour(
    sret: *mut c_void,
-   state: *mut c_void,
-   arg1: usize,
-   arg2: usize,
+   a0: usize,
+   a1: usize,
+   a2: usize,
+   a3: usize,
 ) -> *mut c_void {
    let Some(orig) = ORIG_HEADER.get().copied() else {
       return sret;
    };
+   let state = [a0, a1, a2, a3]
+      .get(HEADER_STATE_ARG.load(Ordering::Acquire))
+      .map_or(ptr::null_mut(), |&arg| ptr::with_exposed_provenance_mut::<u8>(arg));
    if OPEN.load(Ordering::Acquire) && !state.is_null() {
       // SAFETY: `state` is Discord's live settings state, which holds the
       // active page byte at the offset `host::section` reads it at.
-      let page = unsafe { *state.cast::<u8>().add(PAGE_OFFSET.load(Ordering::Acquire)) };
+      let page = unsafe { *state.add(PAGE_OFFSET.load(Ordering::Acquire)) };
       TITLE_PAGE.store(u16::from(page), Ordering::Release);
    }
    // SAFETY: forwards all arguments verbatim to the original render.
-   let out = unsafe { orig(sret, state, arg1, arg2) };
+   let out = unsafe { orig(sret, a0, a1, a2, a3) };
    TITLE_PAGE.store(UNTITLED, Ordering::Release);
    out
 }
@@ -649,6 +741,8 @@ unsafe extern "C" fn sidebar_detour(
    let Some(orig) = ORIG_SIDEBAR.get().copied() else {
       return sret;
    };
+   AFTER_EXPERIENCE.set(false);
+   NEXT_CATEGORY.set(ptr::null_mut());
    let open = OPEN.load(Ordering::Acquire);
    if let Some(call) = SELECTED_CALL.get() {
       call.show(open);
@@ -683,52 +777,119 @@ unsafe extern "C" fn page_changed_detour(state: *mut c_void, cx: *mut c_void) ->
    unsafe { orig(state, cx) }
 }
 
-/// Pushes Sunbird's row right before Log Out's, so it sits under the last
-/// page, Phoenix.
+unsafe extern "C" fn heading_detour(out: *mut u8, heading: *const Heading) -> *mut u8 {
+   let Some(orig) = ORIG_HEADING.get() else {
+      return out;
+   };
+   // SAFETY: forwards the host's live descriptor and return slot unchanged.
+   let result = unsafe { orig(out, heading) };
+   if let Some(group) = ROWS.get().and_then(|rows| rows.group.as_ref()) {
+      if heading as usize == group.after {
+         AFTER_EXPERIENCE.set(true);
+      } else if AFTER_EXPERIENCE.replace(false) {
+         NEXT_CATEGORY.set(out);
+      }
+   }
+   result
+}
+
+/// Inserts Sunbird after Experience. Without category support,
+/// the single-row fallback remains before Log Out.
 unsafe extern "C" fn push_detour(list: *mut c_void, entry: *mut u8) {
    let Some(orig) = ORIG_PUSH.get().copied() else {
       return;
    };
-   if let Some(rows) = ROWS.get()
-      // SAFETY: every entry is the push's size, which holds the click slot.
-      && unsafe { entry.add(rows.click_offset).cast::<usize>().read_unaligned() }
-         == rows.click_vtable
-   {
-      let _ = std::panic::catch_unwind(|| push_sunbird(orig, list, rows));
+   if let Some(rows) = ROWS.get() {
+      let insert = if rows.group.is_some() {
+         let next = NEXT_CATEGORY.get() == entry;
+         if next {
+            NEXT_CATEGORY.set(ptr::null_mut());
+         }
+         next
+      } else {
+         // SAFETY: every entry is the push's size, which holds the click slot.
+         (unsafe {
+            entry
+               .add(rows.click_offset)
+               .cast::<usize>()
+               .read_unaligned()
+         }) == rows.click_vtable
+      };
+      if insert {
+         let _ = std::panic::catch_unwind(|| push_sunbird(orig, list, rows));
+      }
    }
    // SAFETY: forwards both arguments verbatim to the original push.
    unsafe { orig(list, entry) };
 }
 
-/// Builds Sunbird's row with Log Out's constructor, then swaps in its click.
+/// Uses the host's category and row constructors so Sunbird follows its sidebar
+/// styling.
 fn push_sunbird(push: PushFn, list: *mut c_void, rows: &Rows) {
-   const ID: &str = "sunbird-settings";
-   let mut entry = [0u64; MAX_ENTRY / 8];
-   let closure = [0u64; MAX_CLOSURE / 8];
-   let label = SharedString::from_static("Sunbird");
-   let open = OPEN.load(Ordering::Acquire);
+   if let Some(group) = &rows.group {
+      let mut entry = Scratch::<MAX_ENTRY>::zeroed();
+      let heading = Heading {
+         kind:     group.kind,
+         key:      SECTION_KEY.as_ptr().cast(),
+         key_len:  SECTION_KEY.count_bytes(),
+         text:     SECTION_TEXT.as_ptr().cast(),
+         text_len: SECTION_TEXT.count_bytes(),
+         hash:     0x5355_4E42_4752_4F55,
+      };
+      // SAFETY: the native constructor fills an entry-sized slot from static
+      // label data.
+      unsafe {
+         (group.heading)(entry.as_mut_ptr(), &raw const heading);
+         push(list, entry.as_mut_ptr());
+      }
+      for ((tab, icon), click) in Tab::ALL.into_iter().zip(group.icons).zip(&group.clicks) {
+         push_page(push, list, rows, tab, icon, click);
+      }
+      // The decoded separator variant has only its tag.
+      let mut separator = Scratch::<MAX_ENTRY>::zeroed();
+      separator.put(0, group.separator);
+      // SAFETY: push moves the entry.
+      unsafe { push(list, separator.as_mut_ptr()) };
+   } else {
+      push_page(push, list, rows, Tab::General, rows.icon, &rows.click);
+   }
+}
+
+fn push_page(push: PushFn, list: *mut c_void, rows: &Rows, tab: Tab, icon: u16, click: &RcFnVtbl) {
+   let id = tab.id();
+   let mut entry = Scratch::<MAX_ENTRY>::zeroed();
+   let closure = Scratch::<MAX_CLOSURE>::zeroed();
+   let label = SharedString::from_static(tab.title());
+   let open = OPEN.load(Ordering::Acquire) && (rows.group.is_none() || gpui::selected_tab() == tab);
    // SAFETY: the constructor fills the entry (at most `MAX_ENTRY` bytes) and
    // moves in the static label and the closure's `size` zero bytes, boxed with
    // Log Out's layout. Sunbird's vtable keeps that layout and drops nothing,
    // so Discord frees the box as usual, and the push moves the entry in.
    unsafe {
-      let entry = entry.as_mut_ptr().cast::<u8>();
       (rows.row)(
-         entry,
-         ID.as_ptr(),
-         ID.len(),
+         entry.as_mut_ptr(),
+         id.as_ptr(),
+         id.len(),
          &raw const label,
-         rows.icon,
+         icon,
          open,
          false,
-         closure.as_ptr().cast(),
+         closure.as_ptr(),
       );
-      entry
-         .add(rows.click_offset)
-         .cast::<*const RcFnVtbl>()
-         .write_unaligned(&raw const rows.click);
-      push(list, entry);
+      entry.put(rows.click_offset, ptr::from_ref(click));
+      push(list, entry.as_mut_ptr());
    }
+}
+
+unsafe extern "C" fn page_clicked<const PAGE: usize>(
+   _self: *const u64,
+   _event: *const c_void,
+   _window: *mut c_void,
+   _app: *mut c_void,
+) {
+   gpui::select_tab(Tab::ALL[PAGE]);
+   OPEN.store(true, Ordering::Release);
+   crate::modal::force_redraw();
 }
 
 /// The Sunbird row's click, in the shape of [`gpui`]'s button callbacks.

@@ -6,7 +6,7 @@ use std::{
    collections::HashMap,
 };
 
-use phoenix_runtime::update::ASSETS;
+use phoenix_runtime::update::DISCORD_BUILDS;
 
 use crate::notices::{
    self,
@@ -63,6 +63,9 @@ pub fn check() {
       },
    };
    log::warn!("discord version: running {installed}, supported {supported}");
+   if !phoenix_runtime::first_time("discord-build-notice", &supported) {
+      return;
+   }
    let body = format!("Running {installed}, Sunbird supports {supported}. {advice}");
    // Stays until closed: a five second banner at startup goes unread.
    let notice = Notice {
@@ -72,6 +75,7 @@ pub fn check() {
       accent:    Some(WARNING),
       duration:  None,
       pressable: false,
+      picture:   None,
    };
    if notices::show(notice).is_none() {
       phoenix_ui_desktop::notify(title, Some(&body));
@@ -79,8 +83,7 @@ pub fn check() {
 }
 
 fn supported() -> Result<Option<String>, String> {
-   let body = phoenix_runtime::fetch::get(&format!("{ASSETS}discord.json"))
-      .map_err(|err| err.to_string())?;
+   let body = phoenix_runtime::fetch::get(DISCORD_BUILDS).map_err(|err| err.to_string())?;
    let mut builds =
       serde_json::from_slice::<Builds>(&body).map_err(|err| format!("discord.json: {err}"))?;
    Ok(builds.desktop.remove(OS))
@@ -100,7 +103,7 @@ fn compare(installed: &str, supported: &str) -> Option<Ordering> {
 /// The `AppImage`'s version, from the desktop entry its runtime mounts at
 /// `APPDIR`.
 #[cfg(target_os = "linux")]
-fn installed() -> Option<String> {
+pub fn installed() -> Option<String> {
    let dir = std::env::var_os("APPDIR")?;
    std::fs::read_dir(dir)
       .ok()?
@@ -120,7 +123,7 @@ fn installed() -> Option<String> {
 
 /// The exe's file version, from its version resource.
 #[cfg(windows)]
-fn installed() -> Option<String> {
+pub fn installed() -> Option<String> {
    use std::{
       ffi::c_void,
       os::windows::ffi::OsStrExt,
@@ -189,10 +192,29 @@ fn installed() -> Option<String> {
    })
 }
 
-/// macOS lists no supported build yet.
+/// Phoenix stores the release and build number separately in its app bundle.
 #[cfg(target_os = "macos")]
-const fn installed() -> Option<String> {
-   None
+pub fn installed() -> Option<String> {
+   #[derive(serde::Deserialize)]
+   struct Bundle {
+      #[serde(rename = "CFBundleShortVersionString")]
+      release: String,
+      #[serde(rename = "CFBundleVersion")]
+      build:   String,
+   }
+
+   let exe = std::env::current_exe().ok()?;
+   let plist = exe.parent()?.parent()?.join("Info.plist");
+   let output = std::process::Command::new("/usr/bin/plutil")
+      .args(["-convert", "json", "-o", "-", "--"])
+      .arg(plist)
+      .output()
+      .ok()?;
+   if !output.status.success() {
+      return None;
+   }
+   let bundle: Bundle = serde_json::from_slice(&output.stdout).ok()?;
+   Some(format!("{}.{}", bundle.release, bundle.build))
 }
 
 #[cfg(test)]

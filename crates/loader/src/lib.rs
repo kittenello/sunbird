@@ -8,6 +8,8 @@
 //! loader lock. Plugins come from the bundle stored beside this library (when
 //! present) plus `$PHOENIX_HOME/plugins`.
 
+#[cfg(target_os = "android")] mod faults;
+
 use std::{
    env,
    panic::{
@@ -108,8 +110,13 @@ extern "C" fn init() {
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 fn desktop() {
    logging();
+   #[cfg(windows)]
+   windows::name_timezone();
+   #[cfg(target_os = "linux")]
+   linux::name_timezone();
    if env::var_os("SUNBIRD_GATE_ONLY").is_some() {
-      match panic::catch_unwind(AssertUnwindSafe(phoenix_runtime_desktop::open_gate_only)) {
+      let gate_only = || phoenix_runtime_desktop::open_gate_only(&home());
+      match panic::catch_unwind(AssertUnwindSafe(gate_only)) {
          Ok(Ok(())) => log::info!("SUNBIRD_GATE_ONLY: only the access gate is open"),
          Ok(Err(err)) => log::error!("phoenix could not open the access gate: {err}"),
          Err(_) => log::error!("phoenix panicked while opening the access gate"),
@@ -237,7 +244,9 @@ fn home() -> PathBuf {
    {
       // Sits directly under `%LOCALAPPDATA%\DiscordPhoenix\sunbird` so its
       // parent matches Phoenix's `store/<account>/cache.sqlite` root.
-      let base = env::var_os("LOCALAPPDATA").map_or_else(env::temp_dir, PathBuf::from);
+      let base = env::var_os("LOCALAPPDATA")
+         .filter(|dir| !dir.is_empty())
+         .map_or_else(env::temp_dir, PathBuf::from);
       base.join("DiscordPhoenix").join("sunbird")
    }
 }
@@ -285,9 +294,19 @@ mod unix {
       path::Path,
    };
 
+   use base64::{
+      Engine,
+      prelude::BASE64_STANDARD,
+   };
    use misstep::ResultExt;
-   use phoenix_runtime::Plugin;
-   use phoenix_sigs::PLUGIN_BUNDLE;
+   use phoenix_runtime::{
+      Code,
+      Plugin,
+   };
+   use phoenix_sigs::{
+      PLUGIN_BUNDLE,
+      WASM_SUFFIX,
+   };
    use zip::{
       ZipArchive,
       result::ZipError,
@@ -340,11 +359,85 @@ mod unix {
             Err(err) => return Err(err.into()),
          }
       };
-      let plugins: BTreeMap<String, String> = serde_json::from_slice(&bytes)?;
-      Ok(plugins
+      let plugins = serde_json::from_slice::<BTreeMap<String, String>>(&bytes)?;
+      plugins
          .into_iter()
-         .map(|(name, source)| Plugin { name, source })
-         .collect())
+         .map(|(key, text)| {
+            Ok(match key.strip_suffix(WASM_SUFFIX) {
+               Some(name) => {
+                  Plugin {
+                     name: name.to_owned(),
+                     code: Code::Wasm(BASE64_STANDARD.decode(text).context(key)?),
+                  }
+               },
+               None => {
+                  Plugin {
+                     name: key,
+                     code: Code::Js(text),
+                  }
+               },
+            })
+         })
+         .collect()
+   }
+}
+
+#[cfg(windows)]
+mod windows {
+   use std::env;
+
+   /// `DYNAMIC_TIME_ZONE_INFORMATION`.
+   #[repr(C)]
+   struct ZoneInfo {
+      bias:          i32,
+      standard_name: [u16; 32],
+      standard_date: [u16; 8],
+      standard_bias: i32,
+      daylight_name: [u16; 32],
+      daylight_date: [u16; 8],
+      daylight_bias: i32,
+      key_name:      [u16; 128],
+      dst_disabled:  u8,
+   }
+
+   #[link(name = "kernel32")]
+   unsafe extern "system" {
+      fn GetDynamicTimeZoneInformation(info: *mut ZoneInfo) -> u32;
+   }
+
+   /// Zones Windows' ICU has no IANA name for on 26100, so Discord's clock
+   /// falls back to UTC.
+   const UNNAMED: &[(&str, &str)] = &[
+      ("Alberta Standard Time", "America/Edmonton"),
+      ("British Columbia Standard Time", "America/Vancouver"),
+      ("Kamchatka Standard Time", "Asia/Kamchatka"),
+      ("Manitoba Standard Time", "America/Winnipeg"),
+      ("Mid-Atlantic Standard Time", "Etc/GMT+2"),
+   ];
+
+   /// Sets `TZ`, which Discord's clock reads first, for an [`UNNAMED`] zone.
+   pub fn name_timezone() {
+      const INVALID: u32 = u32::MAX;
+      if env::var_os("TZ").is_some() {
+         return;
+      }
+      let mut info = std::mem::MaybeUninit::<ZoneInfo>::zeroed();
+      // SAFETY: `info` is a writable `DYNAMIC_TIME_ZONE_INFORMATION`.
+      if unsafe { GetDynamicTimeZoneInformation(info.as_mut_ptr()) } == INVALID {
+         log::warn!("timezone: {}", std::io::Error::last_os_error());
+         return;
+      }
+      // SAFETY: zeroed is a valid `ZoneInfo`, and the call succeeded.
+      let key = unsafe { info.assume_init() }.key_name;
+      let len = key.iter().position(|&unit| unit == 0).unwrap_or(key.len());
+      let key = String::from_utf16_lossy(&key[..len]);
+      let Some(&(_, name)) = UNNAMED.iter().find(|(windows, _)| *windows == key) else {
+         return;
+      };
+      // SAFETY: runs from the APC on Discord's main thread before its entry
+      // point, so nothing reads the environment concurrently.
+      unsafe { env::set_var("TZ", name) };
+      log::info!("timezone: {key} is {name}");
    }
 }
 
@@ -371,6 +464,40 @@ mod linux {
          unpreload(Path::new(OsStr::from_bytes(path.to_bytes())));
       }
       client
+   }
+
+   /// Sets `TZ` from `/etc/localtime`'s resolved path. Discord's clock names
+   /// the zone from the link's own target, which sandboxes like appimage-run
+   /// point at `/.host-etc/localtime`, so it fell back to UTC.
+   pub fn name_timezone() {
+      const LOCALTIME: &str = "/etc/localtime";
+      const ZONEINFO: &str = "zoneinfo/";
+      if env::var_os("TZ").is_some()
+         || std::fs::read_link(LOCALTIME)
+            .is_ok_and(|target| target.to_string_lossy().contains(ZONEINFO))
+      {
+         return;
+      }
+      let resolved = match std::fs::canonicalize(LOCALTIME) {
+         Ok(resolved) => resolved,
+         Err(err) => {
+            log::warn!("timezone: {LOCALTIME}: {err}");
+            return;
+         },
+      };
+      let resolved = resolved.to_string_lossy();
+      let Some(name) = resolved
+         .rfind(ZONEINFO)
+         .map(|at| &resolved[at + ZONEINFO.len()..])
+         .filter(|name| !name.is_empty())
+      else {
+         log::warn!("timezone: {LOCALTIME} resolves to {resolved}, which names no zone");
+         return;
+      };
+      // SAFETY: constructors run before `main`, while the loader is the only
+      // thread.
+      unsafe { env::set_var("TZ", name) };
+      log::info!("timezone: {name}");
    }
 
    fn unpreload(ours: &Path) {
@@ -561,6 +688,7 @@ fn logging() {
    // The default hook writes to stderr, which Android discards, so a worker
    // thread would die with no trace.
    std::panic::set_hook(Box::new(|info| log::error!("{info}")));
+   faults::install();
 }
 
 #[cfg(not(any(target_os = "android", target_vendor = "apple")))]

@@ -92,7 +92,7 @@ pub enum Error {
 }
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found = match crate::located::get("commands::commands", || commands::commands(ix)) {
+   let found = match crate::located::COMMANDS.get(ix) {
       Ok(found) => found,
       Err(err) => {
          log::warn!("commands: {err}, plugins fall back to the UI");

@@ -2,10 +2,11 @@
 //! (`phoenix.ui.addServerTooltip`).
 //!
 //! The detour on what draws the bottom of the tooltip, the voice channels and
-//! streams that [`server_tooltip::tooltip`] finds, puts the plugins' rows
-//! under it, or alone where the server has none. Each row is its pieces side
-//! by side: icons or colored text. Plugins render on a worker thread and what
-//! they return is kept per server, so the tooltip never waits on them.
+//! streams that [`phoenix_sigs::locate::server_tooltip::tooltip`] finds, puts
+//! the plugins' rows under it, or alone where the server has none. Each row is
+//! its pieces side by side: icons or colored text. Plugins render on a worker
+//! thread and what they return is kept per server, so the tooltip never waits
+//! on them.
 
 use std::{
    collections::HashMap,
@@ -29,10 +30,12 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_sigs::locate::server_tooltip;
 
 use crate::{
-   accessories::invalidate_discord_windows,
+   accessories::{
+      RenderedAccessory,
+      invalidate_discord_windows,
+   },
    cache::{
       BoundedCache,
       batch,
@@ -109,9 +112,8 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       return;
    }
    // Without it, plugins' icons show as their text.
-   gpui::locate_svg(image);
-   let found = match crate::located::get("server_tooltip::tooltip", || server_tooltip::tooltip(ix))
-   {
+   gpui::locate_svg(ix);
+   let found = match crate::located::SERVER_TOOLTIP.get(ix) {
       Ok(found) => found,
       Err(err) => {
          log::warn!("server tooltip: {err}");
@@ -135,6 +137,28 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          found.render,
          found.guild
       );
+   }
+}
+
+/// Whether a JS or wasm plugin adds rows.
+fn active() -> bool {
+   ACTIVE.load(Ordering::Acquire) > 0
+      || phoenix_runtime::wasm_decorates(phoenix_runtime::Decoration::ServerTooltip)
+}
+
+/// Asks the plugins again for `guild`, or for every server.
+pub fn redecorate(guild: Option<u64>) {
+   if active() {
+      let _ = worker();
+   }
+   match guild {
+      Some(guild) => {
+         if let Ok(mut cache) = CACHE.write() {
+            cache.remove(guild);
+         }
+         invalidate_discord_windows();
+      },
+      None => clear_cache(),
    }
 }
 
@@ -277,15 +301,20 @@ fn worker() -> Option<&'static mpsc::Sender<u64>> {
 fn render_requests(rx: &mpsc::Receiver<u64>) {
    while let Ok(guild) = rx.recv() {
       for guild in batch(guild, rx) {
-         if ACTIVE.load(Ordering::Acquire) == 0 {
+         if !active() {
             break;
          }
          let generation = generation();
          let Some(seen) = CACHE.read().ok().and_then(|cache| cache.revision(guild)) else {
             continue;
          };
-         let rows = phoenix_runtime::engine()
+         let mut rows = phoenix_runtime::engine()
             .map_or_default(|engine| crate::js::ui::render_server_tooltip(&engine, guild));
+         rows.extend(
+            phoenix_runtime::wasm_decorate(phoenix_runtime::Decoration::ServerTooltip, guild)
+               .into_iter()
+               .map(|rendered| rendered.pieces.iter().map(RenderedAccessory::piece_of).collect()),
+         );
          store(guild, rows, generation, Some(seen));
       }
    }
@@ -335,7 +364,7 @@ extern "C" fn render(
    let original = *ORIGINAL.wait();
    // SAFETY: the trampoline runs the original with Phoenix's arguments.
    let returned = unsafe { original(out, this, window, cx) };
-   if ACTIVE.load(Ordering::Acquire) == 0 || this.is_null() {
+   if !active() || this.is_null() {
       return returned;
    }
    // SAFETY: the tooltip's `self` keeps the server's id at the decoded field.

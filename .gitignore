@@ -15,6 +15,9 @@
 !flake.nix
 
 !.github/
+!.github/ISSUE_TEMPLATE/
+!.github/ISSUE_TEMPLATE/*.md
+!.github/pull_request_template.md
 !.github/workflows/
 !.github/workflows/*.yml
 !.github/dependabot.yml
@@ -44,6 +47,9 @@
 !docs/phoenix-*.json
 !docs/phoenix-*.md
 
+!wit/
+!wit/*.wit
+
 !frida/
 !frida/*.js
 !frida/*.mjs
@@ -56,9 +62,15 @@
 
 !plugins/
 !plugins/*/
+!plugins/.cargo/config.toml
+!plugins/rust-toolchain.toml
+!plugins/Cargo.lock
+!plugins/Cargo.toml
+!plugins/*/Cargo.toml
 !plugins/*/manifest.ts
 !plugins/*/src/
 !plugins/*/src/**/
+!plugins/*/src/**/*.rs
 !plugins/*/src/**/*.ts
 !plugins/tsconfig.json
 

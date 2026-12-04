@@ -150,10 +150,10 @@ impl Target {
             })
          },
          Self::Tab => {
-            let (row, indicator) = tab_row(mirror, id)?;
+            let strip = tab_row(mirror, id)?;
             Some(Placement {
-               parent: row,
-               before: Some(indicator),
+               parent: strip.row,
+               before: Some(strip.indicator),
                place:  Place::User(seen.profile_user.clone()),
             })
          },
@@ -234,12 +234,38 @@ fn after(mirror: &Mirror, node: i32, place: Place) -> Option<Placement> {
    })
 }
 
-/// The row holding the tabs of the profile whose pages are `pager`, and its
-/// last child, the sliding indicator.
+/// A tab's label: its text, under an inner view on 356207 (`tab > inner >
+/// text`) and right under the tab on 358200 (`tab > text`).
+pub fn tab_label(tab: &Node) -> Option<&Node> {
+   let first = tab.kids.first()?;
+   if first.kind == ViewKind::Text {
+      Some(first)
+   } else {
+      first.kids.first()
+   }
+}
+
+/// A profile pager's tab strip: Phoenix's tabs, where plugin tabs go, and the
+/// selection indicator.
+pub struct TabRow {
+   /// The row holding Phoenix's tabs, which plugin tabs join.
+   pub row:       i32,
+   /// Phoenix's own tabs, in order.
+   pub tabs:      Vec<i32>,
+   /// The bar that slides under the selected tab, the row's last kid, which
+   /// plugin tabs go before.
+   pub indicator: i32,
+   /// The horizontal scroller the strip sits in.
+   pub strip:     Option<i32>,
+}
+
+/// The tab strip of the profile whose pages are `pager`.
 ///
 /// `column > [tabs > stack > column > [strip > row > [tab…, indicator],
-/// divider], frame > pager]`
-pub fn tab_row(mirror: &Mirror, pager: i32) -> Option<(i32, i32)> {
+/// divider], frame > pager]` on 356207. 358200 moves the divider into the
+/// strip, `strip > view > [row, divider]`. Read from structure alone, since
+/// the tabs' own props may come in a later batch.
+pub fn tab_row(mirror: &Mirror, pager: i32) -> Option<TabRow> {
    let frame = mirror.parent(pager)?;
    let siblings = mirror.kids(mirror.parent(frame)?);
    let at = siblings.iter().position(|sibling| *sibling == frame)?;
@@ -247,11 +273,23 @@ pub fn tab_row(mirror: &Mirror, pager: i32) -> Option<(i32, i32)> {
    for _ in 0..4 {
       node = *mirror.kids(node).first()?;
    }
-   let kids = mirror.kids(node);
-   if kids.len() < 2 {
+   let strip = mirror.parent(node);
+   if let [row, divider] = mirror.kids(node)
+      && mirror.kids(*row).len() > 2
+      && mirror.kids(*divider).is_empty()
+   {
+      node = *row;
+   }
+   let (indicator, tabs) = mirror.kids(node).split_last()?;
+   if tabs.is_empty() {
       return None;
    }
-   Some((node, *kids.last()?))
+   Some(TabRow {
+      row: node,
+      tabs: tabs.to_vec(),
+      indicator: *indicator,
+      strip,
+   })
 }
 
 /// What the dispatches and batches showed about the screen.
@@ -432,35 +470,24 @@ impl Templates {
       if let Some(page) = page.and_then(|page| mirror.snapshot(*page, created)) {
          self.page_text = first_text_color(&page).or(self.page_text);
       }
-      let Some((row, _)) = tab_row(mirror, pager) else {
+      let Some(TabRow { tabs, .. }) = tab_row(mirror, pager) else {
          return;
       };
-      let tabs = mirror.kids(row);
       let color = |tab: &Node| {
-         match tab
-            .kids
-            .first()?
-            .kids
-            .first()
-            .and_then(|text| get_prop(&text.props, Prop::COLOR))
-         {
+         match tab_label(tab).and_then(|text| get_prop(&text.props, Prop::COLOR)) {
             Some(Value::I64(color)) => Some(*color),
             Some(Value::I32(color)) => Some(i64::from(*color)),
             _ => None,
          }
       };
-      for tab in &tabs[..tabs.len() - 1] {
+      for tab in &tabs {
          let Some(node) = mirror.snapshot(*tab, created) else {
             continue;
          };
          let selected = get_prop(&node.props, prop!("accessibilitySelected"));
          if matches!(selected, Some(Value::Bool(true))) {
             self.tab_color = color(&node).or(self.tab_color);
-         } else if node
-            .kids
-            .first()
-            .is_some_and(|inner| !inner.kids.is_empty())
-         {
+         } else if tab_label(&node).is_some() {
             self.tab = Some(node);
          }
       }
@@ -745,10 +772,8 @@ impl Templates {
 
    /// A plugin tab's text color when selected, and when not.
    pub fn tab_colors(&self) -> (i64, i64) {
-      let unselected = self
-         .tab
-         .as_ref()
-         .and_then(|tab| tab.kids.first()?.kids.first())
+      let label = self.tab.as_ref().and_then(tab_label);
+      let unselected = label
          .and_then(|text| {
             match get_prop(&text.props, Prop::COLOR) {
                Some(Value::I64(color)) => Some(*color),
@@ -757,6 +782,12 @@ impl Templates {
             }
          })
          .unwrap_or(tabs::MUTED);
+      // 358200 lights the selected label in its `worklet`, every label keeping
+      // the unselected color in `color`: the profile theme's text, dimmed
+      // by alpha. Selected is that text at full opacity.
+      if label.is_some_and(|text| get_prop(&text.props, prop!("worklet")).is_some()) {
+         return (unselected | 0xFF00_0000, unselected);
+      }
       (self.tab_color.unwrap_or(tabs::ACCENT), unselected)
    }
 

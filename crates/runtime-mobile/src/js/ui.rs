@@ -384,6 +384,20 @@ pub fn ui_object<'js>(ctx: &Ctx<'js>, plugin: &str, tree: bool) -> rquickjs::Res
          remover(&ctx, move |_| crate::bridge::enable_haptics(handle), None)
       })?,
    )?;
+   // Go Live is Desktop Phoenix only.
+   ui.set(
+      "unlockStreamQuality",
+      Function::new(ctx.clone(), |ctx: Ctx<'js>| remover(&ctx, |_| {}, None))?,
+   )?;
+   // The account row's buttons are drawn on Desktop Phoenix only.
+   ui.set(
+      "addAccountButton",
+      Function::new(ctx.clone(), |ctx: Ctx<'js>| -> rquickjs::Result<Function<'js>> {
+         let handle = remover(&ctx, |_| {}, None)?;
+         handle.set("update", Function::new(ctx.clone(), || {})?)?;
+         Ok(handle)
+      })?,
+   )?;
    // The user area panel is drawn on Desktop Phoenix only.
    ui.set(
       "addUserPanel",

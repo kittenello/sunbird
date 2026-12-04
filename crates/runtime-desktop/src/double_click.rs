@@ -19,6 +19,8 @@ use std::{
    },
 };
 
+use phoenix_runtime::Gesture;
+
 use crate::{
    gpui::{
       self,
@@ -26,6 +28,10 @@ use crate::{
       RcFnVtbl,
    },
    modal,
+   os::{
+      DesktopOs,
+      Os,
+   },
 };
 
 /// `gpui::MouseDownEvent`, measured on build 2233: `click_count` and the
@@ -38,6 +44,7 @@ const RIGHT: u8 = 3;
 const PRESS_WINDOW: Duration = Duration::from_secs(2);
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static WASM_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// The message whose menu a double click pressed, and when: Discord builds a
 /// menu again on each frame it draws, so it stays empty for a moment after.
 static PRESSED: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
@@ -73,16 +80,39 @@ static ROW_PRESS_VTBL: RcFnVtbl = RcFnVtbl {
 
 const unsafe extern "C" fn noop_drop(_data: *mut u8) {}
 
-/// Whether a plugin listens for double clicks.
+/// Whether a JS plugin listens for double clicks.
 pub fn set_active(active: bool) {
    ACTIVE.store(active, Ordering::Release);
+}
+
+/// Whether a wasm plugin asks about double clicks.
+pub fn set_wasm_active(active: bool) {
+   WASM_ACTIVE.store(active, Ordering::Release);
+}
+
+fn active() -> bool {
+   ACTIVE.load(Ordering::Acquire) || WASM_ACTIVE.load(Ordering::Acquire)
+}
+
+/// The menu item a wasm plugin picks for a double click on `message`.
+fn wasm_item(message: u64, modifiers: phoenix_runtime::TapModifiers) -> Option<String> {
+   if !WASM_ACTIVE.load(Ordering::Acquire) {
+      return None;
+   }
+   let json = crate::rows::json(message)
+      .map_or_else(|| format!("{{\"id\":\"{message}\"}}"), |json| json.to_string());
+   let item = match phoenix_runtime::wasm_double_tap(&json, Some(modifiers))? {
+      Gesture::Reply => "reply",
+      Gesture::Edit => "edit",
+   };
+   Some(item.to_owned())
 }
 
 /// Wraps the row `MessageRow::render` returned in `sret` in a div that
 /// listens for presses on message `message`. The listener is zero-sized, so
 /// the id rides in its data pointer, which GPUI never reads or frees.
 pub fn wrap_row(sret: *mut RawAnyElement, message: u64) {
-   if !ACTIVE.load(Ordering::Acquire) || message == 0 {
+   if !active() || message == 0 {
       return;
    }
    let Some(mut div) = gpui::v_stack(0.0) else {
@@ -134,12 +164,14 @@ pub fn hidden(message: u64) -> bool {
       .is_some_and(|(held, at)| held == message && at.elapsed() < HIDE_FOR)
 }
 
-/// Whether a press waits for a menu.
+/// Whether a press waits for a menu. An expired one stays until the next
+/// double click replaces it, since `take_press` leaves it in place.
 pub fn pending() -> bool {
    PENDING
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
-      .is_some()
+      .as_ref()
+      .is_some_and(|held| held.at.elapsed() <= PRESS_WINDOW)
 }
 
 /// The chat pane's Reply and Edit, run straight from a double click with the
@@ -156,10 +188,7 @@ pub mod pane {
       },
    };
 
-   use phoenix_sigs::locate::chat::{
-      self,
-      PaneCommands,
-   };
+   use phoenix_sigs::locate::chat::PaneCommands;
 
    /// `WeakEntity<ChatPaneView>`: its id, ref counts and type.
    type Handle = [u8; HANDLE];
@@ -178,7 +207,7 @@ pub mod pane {
       LazyLock::new(|| Mutex::new(HashMap::new()));
 
    pub fn install(ix: &crate::located::LazyIndex<'_>) {
-      match crate::located::get("chat::pane_commands", || chat::pane_commands(ix)) {
+      match crate::located::PANE_COMMANDS.get(ix) {
          Ok(found) => {
             let _ = COMMANDS.set(found);
          },
@@ -285,8 +314,10 @@ unsafe fn row_press(
          return;
       }
       let message = data as u64;
-      let Some(item) =
-         phoenix_runtime::engine().and_then(|engine| crate::js::ui::double_tap(&engine, message))
+      let modifiers = Os::tap_modifiers();
+      let Some(item) = phoenix_runtime::engine()
+         .and_then(|engine| crate::js::ui::double_tap(&engine, message))
+         .or_else(|| wasm_item(message, modifiers))
       else {
          return;
       };

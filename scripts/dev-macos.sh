@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-REPO=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+REPO=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 TARGET="${CARGO_TARGET_DIR:-$REPO/target}"
 SUNBIRD="$HOME/Library/Application Support/Sunbird"
 COPY="$SUNBIRD/Sunbird.app"
@@ -34,7 +34,9 @@ plugins() {
    node -e 'for (const p of require(process.argv[1])) if (p.name !== "example") console.log(p.name)' \
       "$REPO/web/plugins/index.json" |
       while read -r name; do
-         cp "$REPO/web/plugins/$name.js" "$DATA/plugins/"
+         for file in "$REPO/web/plugins/$name.js" "$REPO/web/plugins/$name.wasm"; do
+            if [ -f "$file" ]; then cp "$file" "$DATA/plugins/"; fi
+         done
       done
    echo "Copied plugins to $DATA/plugins"
 }
@@ -74,8 +76,9 @@ case "$cmd" in
       name="${2:?usage: $0 hot <plugin>}"
       tmp=$(mktemp -d)
       (cd "$REPO" && node web/tools/bundle-plugins.ts --out "$tmp" "$name")
-      api -X PUT -H "Content-Type: text/javascript; charset=utf-8" \
-         --data-binary "@$tmp/$name.js" "http://127.0.0.1:4242/plugins/$name"
+      file="$tmp/$name.js"
+      [ -f "$tmp/$name.wasm" ] && file="$tmp/$name.wasm"
+      api -X PUT --data-binary "@$file" "http://127.0.0.1:4242/plugins/$name"
       echo
       rm -rf "$tmp"
       ;;

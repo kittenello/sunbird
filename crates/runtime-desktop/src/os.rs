@@ -17,7 +17,7 @@ pub trait DesktopOs {
 
    /// The calling thread's id as the OS and debuggers show it.
    #[cfg_attr(
-      not(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), target_os = "macos")),
+      not(any(x86_desktop, target_os = "macos", windows)),
       expect(dead_code, reason = "phoenix.native.hook, its one reader, has no arm64 Linux stub")
    )]
    fn current_thread_id() -> u32;
@@ -29,6 +29,15 @@ pub trait DesktopOs {
    /// Copies `len` bytes of this process's memory at `addr`, or the readable
    /// start of them. Unmapped memory gives `None` instead of a fault.
    fn read_memory(addr: usize, len: usize) -> Option<Vec<u8>>;
+
+   /// The OS and its version, for `/debug`.
+   fn system() -> String;
+
+   /// Whether the primary mouse button is down right now, where the OS says.
+   fn primary_held() -> Option<bool>;
+
+   /// Called on the UI thread before a double click reaches plugins.
+   fn tap_modifiers() -> phoenix_runtime::TapModifiers;
 }
 
 #[cfg(target_os = "linux")] pub use linux::Linux as Os;
@@ -66,9 +75,38 @@ mod windows {
       fn InvalidateRect(hwnd: isize, rect: *const c_void, erase: i32) -> i32;
    }
 
+   #[repr(C)]
+   struct OsVersionInfo {
+      size:     u32,
+      major:    u32,
+      minor:    u32,
+      build:    u32,
+      platform: u32,
+      service:  [u16; 128],
+   }
+
+   #[link(name = "ntdll")]
+   unsafe extern "system" {
+      fn RtlGetVersion(info: *mut OsVersionInfo) -> i32;
+   }
+
+   #[link(name = "user32")]
+   unsafe extern "system" {
+      fn GetAsyncKeyState(key: i32) -> i16;
+      fn GetKeyState(key: i32) -> i16;
+      fn GetSystemMetrics(index: i32) -> i32;
+   }
+
    pub struct Windows;
 
    impl DesktopOs for Windows {
+      fn tap_modifiers() -> phoenix_runtime::TapModifiers {
+         // SAFETY: valid virtual keys, queried on the thread processing the
+         // click.
+         let (ctrl, shift) = unsafe { (GetKeyState(0x11) < 0, GetKeyState(0x10) < 0) };
+         phoenix_runtime::TapModifiers { ctrl, shift }
+      }
+
       fn install(_image: &Image<'static>, _ix: &crate::located::LazyIndex<'_>) {}
 
       fn force_redraw(validation_offset: usize) {
@@ -83,11 +121,39 @@ mod windows {
       }
 
       fn image_base(image: &Image<'_>) -> usize {
-         image.pdata.map_or(0, |(base, ..)| base)
+         image.pdata.map_or(0, |pdata| pdata.image_base)
       }
 
       fn read_memory(addr: usize, len: usize) -> Option<Vec<u8>> {
          x86::read_memory(addr, len)
+      }
+
+      /// `RtlGetVersion`, which reports the real version where
+      /// `GetVersionEx` answers per the exe's manifest.
+      fn system() -> String {
+         let mut info = OsVersionInfo {
+            size:     u32::try_from(size_of::<OsVersionInfo>()).unwrap_or_default(),
+            major:    0,
+            minor:    0,
+            build:    0,
+            platform: 0,
+            service:  [0; 128],
+         };
+         // SAFETY: `info` is an `OSVERSIONINFOW` with its size filled in.
+         unsafe { RtlGetVersion(&raw mut info) };
+         format!("Windows {}.{}.{}", info.major, info.minor, info.build)
+      }
+
+      /// The physical button the primary one is, `VK_RBUTTON` when swapped.
+      /// `GetKeyState` would miss a release outside Discord's windows, which
+      /// never reaches its thread.
+      fn primary_held() -> Option<bool> {
+         const SM_SWAPBUTTON: i32 = 23;
+         // SAFETY: no preconditions.
+         let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+         // SAFETY: no preconditions.
+         let state = unsafe { GetAsyncKeyState(if swapped { 0x02 } else { 0x01 }) };
+         Some(state < 0)
       }
    }
 
@@ -168,7 +234,6 @@ mod linux {
       image::Image,
       x86,
    };
-   use phoenix_sigs::desktop;
 
    use super::DesktopOs;
 
@@ -288,12 +353,10 @@ mod linux {
 
    /// Builds clip pipelines without `vapostproc`, whose frames fail on some VA
    /// drivers and freeze the clip.
-   fn skip_va_scaler(image: &Image<'static>) {
-      let skip = if crate::X86_CODE {
-         desktop::va_scaler_lookup(image)
-      } else {
-         phoenix_sigs::macos::va_scaler_lookup(image)
-      };
+   fn skip_va_scaler(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+      let skip = crate::located::get("locate::video::va_scaler", || {
+         phoenix_sigs::locate::video::va_scaler(ix)
+      });
       let skip = match skip {
          Ok(skip) => skip,
          Err(err) => {
@@ -303,8 +366,8 @@ mod linux {
       };
       // SAFETY: rewrites one branch to its unconditional form, from `prepare`
       // before Discord's threads run.
-      match unsafe { image.write_code(skip.at, &skip.patch[..skip.len]) } {
-         Ok(()) => log::info!("desktop video: skipping vapostproc @ {:#x}", skip.at),
+      match unsafe { image.write_code(skip.site, &skip.patched[..skip.len]) } {
+         Ok(()) => log::info!("desktop video: skipping vapostproc @ {:#x}", skip.site),
          Err(err) => log::warn!("desktop video: {err}"),
       }
    }
@@ -515,9 +578,7 @@ mod linux {
    }
 
    fn install_primary_display(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-      let found = crate::located::get("locate::linux_primary_display", || {
-         phoenix_sigs::locate::linux_primary_display(ix)
-      });
+      let found = crate::located::PRIMARY_DISPLAY.get(ix);
       let found = match found {
          Ok(found) => found,
          Err(err) => {
@@ -564,14 +625,16 @@ mod linux {
    pub struct Linux;
 
    impl DesktopOs for Linux {
+      fn tap_modifiers() -> phoenix_runtime::TapModifiers {
+         crate::shortcuts::linux::tap_modifiers()
+      }
+
       fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-         skip_va_scaler(image);
+         skip_va_scaler(image, ix);
          allow_avdec_h264(image, ix);
          offer_system_frames();
          install_primary_display(image, ix);
-         let found = crate::located::get("locate::wayland_frame", || {
-            phoenix_sigs::locate::wayland_frame(ix)
-         });
+         let found = crate::located::WAYLAND_FRAME.get(ix);
          let found = match found {
             Ok(found) => found,
             Err(err) => {
@@ -632,6 +695,26 @@ mod linux {
       fn read_memory(addr: usize, len: usize) -> Option<Vec<u8>> {
          x86::read_memory(addr, len)
       }
+
+      /// The distribution's `PRETTY_NAME` and the kernel release.
+      fn system() -> String {
+         let distro = std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|release| {
+               release.lines().find_map(|line| {
+                  line
+                     .strip_prefix("PRETTY_NAME=")
+                     .map(|name| name.trim_matches('"').to_owned())
+               })
+            })
+            .unwrap_or_else(|| "Linux".to_owned());
+         let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+         format!("{distro}, kernel {}", kernel.trim())
+      }
+
+      fn primary_held() -> Option<bool> {
+         None
+      }
    }
 }
 
@@ -646,14 +729,32 @@ mod macos {
 
    pub struct Macos;
 
+   #[link(name = "CoreGraphics", kind = "framework")]
+   unsafe extern "C" {
+      fn CGEventSourceFlagsState(state: i32) -> u64;
+   }
+
    impl DesktopOs for Macos {
+      fn tap_modifiers() -> phoenix_runtime::TapModifiers {
+         // SAFETY: 1 is kCGEventSourceStateCombinedSessionState, with no
+         // pointer arguments.
+         let flags = unsafe { CGEventSourceFlagsState(1) };
+         phoenix_runtime::TapModifiers {
+            // Control-click opens the native context menu on macOS.
+            ctrl:  flags & (1 << 20) != 0,
+            shift: flags & (1 << 17) != 0,
+         }
+      }
+
       /// Points Discord's relaunch after an update at the launcher in
       /// `$SUNBIRD`, set by the copy's Info.plist, since the updated bundle is
       /// signed by Discord again and ignores the loader.
-      fn install(image: &Image<'static>, _ix: &crate::located::LazyIndex<'_>) {
+      fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          const SCRIPT: &[u8] = br#"while kill -0 $0 2>&-;do sleep .2;done;/usr/bin/open -n "${SUNBIRD:-$1}";rm -rf "$2""#;
 
-         let at = match phoenix_sigs::macos::relaunch_script(image) {
+         let at = match crate::located::get("macos::relaunch_script", || {
+            phoenix_sigs::locate::macos::relaunch_script(ix)
+         }) {
             Ok(at) => at,
             Err(err) => {
                log::warn!("relaunch: {err}, an update restarts without Sunbird");
@@ -661,7 +762,7 @@ mod macos {
             },
          };
          let mut script = SCRIPT.to_vec();
-         script.resize(phoenix_sigs::macos::RELAUNCH_SCRIPT.len(), b' ');
+         script.resize(phoenix_sigs::locate::macos::RELAUNCH_SCRIPT.len(), b' ');
          // SAFETY: a string no thread reads while the loader's constructor
          // runs, replaced by one of the same length.
          match unsafe { image.write_code(at, &script) } {
@@ -708,6 +809,30 @@ mod macos {
 
       fn read_memory(addr: usize, len: usize) -> Option<Vec<u8>> {
          x86::read_memory(addr, len)
+      }
+
+      /// `kern.osproductversion`, like `13.5`.
+      fn system() -> String {
+         let mut buf = [0u8; 32];
+         let mut len = buf.len();
+         // SAFETY: the name is NUL-terminated and `buf` holds `len` bytes.
+         let ok = unsafe {
+            libc::sysctlbyname(
+               c"kern.osproductversion".as_ptr(),
+               buf.as_mut_ptr().cast(),
+               &raw mut len,
+               std::ptr::null_mut(),
+               0,
+            )
+         } == 0;
+         let version = buf.get(..len).filter(|_| ok).map(|bytes| {
+            String::from_utf8_lossy(bytes).trim_end_matches('\0').to_owned()
+         });
+         format!("macOS {}", version.unwrap_or_default())
+      }
+
+      fn primary_held() -> Option<bool> {
+         None
       }
    }
 }

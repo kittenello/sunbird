@@ -67,6 +67,20 @@ impl Val {
 /// Each register's value, indexed by [`Reg`].
 pub type Regs = [Val; 32];
 
+/// The immediate a store of `value` writes, as far as `regs` tell.
+#[cfg(desktop_locators)]
+pub(crate) fn imm_of(value: Value, regs: &Regs) -> Option<u64> {
+   match value {
+      Value::Imm(imm) => Some(imm),
+      Value::Reg(reg) => {
+         match regs[usize::from(reg)] {
+            Val::Imm(imm) => Some(imm),
+            _ => None,
+         }
+      },
+   }
+}
+
 /// A direct call, or one [`Op`] leaves as [`Op::Other`] since its target
 /// is only in a register or memory.
 pub(crate) const fn calls(step: &Step) -> bool {
@@ -137,6 +151,7 @@ pub fn walk(isa: Isa, steps: &[Step], mut visit: impl FnMut(usize, &Step, &Regs)
          Op::Load {
             reg, base, offset, ..
          } => set(reg, of(base).loaded(offset)),
+         Op::LoadIndexed { reg, .. } => set(reg, Val::Unknown),
          Op::LoadPair {
             regs: [first, second],
             base,
@@ -162,7 +177,7 @@ pub fn walk(isa: Isa, steps: &[Step], mut visit: impl FnMut(usize, &Step, &Regs)
          Op::Ret => ended = true,
          _ => ended = jumps_away(step),
       }
-      if calls(step) {
+      if calls(step) && !probes_stack(isa, steps, index) {
          for (reg, val) in regs.iter_mut().enumerate() {
             if isa.caller_saved() & 1 << reg != 0 {
                *val = Val::Unknown;
@@ -179,7 +194,7 @@ pub fn walk(isa: Isa, steps: &[Step], mut visit: impl FnMut(usize, &Step, &Regs)
 ///
 /// `holds(reg)` tells whether `reg` carries the value `entry` held on entry: a
 /// copy of it, or a reload of a slot it was spilled to through a base register
-/// left alone since. A call clobbers the caller-saved copies.
+/// left alone since (pairs included). A call clobbers the caller-saved copies.
 pub fn follow(
    isa: Isa,
    steps: &[Step],
@@ -198,6 +213,17 @@ pub fn follow(
             offset,
             size: 8,
          } if holds(value) => (Some((base, offset)), None),
+         Op::StorePair {
+            values: [first, second],
+            base,
+            offset,
+            size: 8,
+         } if holds(first) || holds(second) => {
+            (
+               Some((base, if holds(first) { offset } else { offset + 8 })),
+               None,
+            )
+         },
          Op::Move { dst, src } if holds(src) => (None, Some(dst)),
          Op::Load {
             reg,
@@ -205,6 +231,20 @@ pub fn follow(
             offset,
             size: 8,
          } if spills.contains(&(base, offset)) => (None, Some(reg)),
+         Op::LoadPair {
+            regs: [first, second],
+            base,
+            offset,
+            size: 8,
+         } => {
+            let slot = |at| spills.contains(&(base, at));
+            let reg = if slot(offset) {
+               Some(first)
+            } else {
+               slot(offset + 8).then_some(second)
+            };
+            (None, reg)
+         },
          _ => (None, None),
       };
       copies &= !step.writes;
@@ -219,19 +259,24 @@ pub fn follow(
    }
 }
 
-/// Whether the call at `steps[index]` is Win64's `__chkstk`, which a frame over
-/// a page opens with as `mov eax, size; call __chkstk` and which keeps every
-/// register but `rax`.
+/// Whether the call at `steps[index]` is Windows' `__chkstk`, which a frame
+/// over a page opens with as `mov eax, size; call __chkstk` on x86-64 (keeping
+/// every register but `rax`) and `mov x15, size / 16; bl __chkstk` on arm64
+/// (keeping all but `x16` and `x17`).
 #[cfg(desktop_locators)]
-fn probes_stack(isa: Isa, steps: &[Step], index: usize) -> bool {
-   isa == (Isa::X86_64 { win64: true })
-      && index
-         .checked_sub(1)
-         .and_then(|at| steps.get(at))
-         .is_some_and(|before| matches!(before.op, Op::Imm { reg, .. } if reg == isa.ret()))
+pub(crate) fn probes_stack(isa: Isa, steps: &[Step], index: usize) -> bool {
+   let size = match isa {
+      Isa::X86_64 { win64: true } => isa.ret(),
+      Isa::Aarch64 => 15,
+      _ => return false,
+   };
+   index
+      .checked_sub(1)
+      .and_then(|at| steps.get(at))
+      .is_some_and(|before| matches!(before.op, Op::Imm { reg, .. } if reg == size))
 }
 
 #[cfg(not(desktop_locators))]
-const fn probes_stack(_isa: Isa, _steps: &[Step], _index: usize) -> bool {
+pub(crate) const fn probes_stack(_isa: Isa, _steps: &[Step], _index: usize) -> bool {
    false
 }

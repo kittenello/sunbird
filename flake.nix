@@ -19,10 +19,19 @@
       systems = [
         "x86_64-linux"
         "aarch64-linux"
+        "aarch64-darwin"
       ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
     in
     {
+      packages = forAllSystems (
+        system:
+        import ./nix/packages.nix {
+          pkgs = nixpkgs.legacyPackages.${system};
+          fenix = fenix.packages.${system};
+        }
+      );
+
       devShells = forAllSystems (
         system:
         let
@@ -53,6 +62,7 @@
             packages = [
               toolchain
               android.sdk
+              pkgs.binaryen
               pkgs.cargo-ndk
               pkgs.esbuild
               pkgs.jdk_headless

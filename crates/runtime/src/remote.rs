@@ -553,7 +553,7 @@ fn read_request(stream: &TcpStream) -> std::io::Result<Request> {
 
 /// Percent-decodes a URI component. A `%` not followed by two hex digits stays
 /// as it is.
-fn percent_decode(raw: &str) -> String {
+pub(crate) fn percent_decode(raw: &str) -> String {
    let bytes = raw.as_bytes();
    let mut out = Vec::with_capacity(bytes.len());
    let mut at = 0;
@@ -760,6 +760,10 @@ enum ControlJson<'a> {
       value:   &'a str,
       options: Vec<ChoiceJson<'a>>,
    },
+   Multiselect {
+      value:   &'a [String],
+      options: Vec<ChoiceJson<'a>>,
+   },
    Number {
       value: f64,
    },
@@ -777,6 +781,18 @@ struct SettingJson<'a> {
    control:     ControlJson<'a>,
 }
 
+fn choices_json(options: &[crate::Choice]) -> Vec<ChoiceJson<'_>> {
+   options
+      .iter()
+      .map(|choice| {
+         ChoiceJson {
+            value: &choice.value,
+            label: &choice.label,
+         }
+      })
+      .collect()
+}
+
 impl<'a> From<&'a Setting> for SettingJson<'a> {
    fn from(setting: &'a Setting) -> Self {
       let control = match &setting.control {
@@ -790,15 +806,13 @@ impl<'a> From<&'a Setting> for SettingJson<'a> {
          Control::Select { options, chosen } => {
             ControlJson::Select {
                value:   chosen,
-               options: options
-                  .iter()
-                  .map(|choice| {
-                     ChoiceJson {
-                        value: &choice.value,
-                        label: &choice.label,
-                     }
-                  })
-                  .collect(),
+               options: choices_json(options),
+            }
+         },
+         Control::Multi { options, chosen } => {
+            ControlJson::Multiselect {
+               value:   chosen,
+               options: choices_json(options),
             }
          },
          Control::Number(value) => ControlJson::Number { value: *value },
@@ -884,6 +898,36 @@ fn update_state() -> Reply {
    })
 }
 
+/// Installs a JS bundle, or a wasm component by its magic bytes.
+fn install(name: &str, body: &[u8]) -> Reply {
+   let saved = if body.starts_with(crate::WASM_MAGIC) {
+      crate::save_wasm(name, body.to_vec())
+   } else {
+      save_js(name, body)
+   };
+   match saved {
+      Ok(()) => {
+         crate::refresh_settings();
+         ok_json(&Done::Installed(name))
+      },
+      Err(message @ crate::Error::PluginStart { .. }) => {
+         err("422 Unprocessable Entity", &message.to_string())
+      },
+      Err(message @ crate::Error::Wasm(_)) => err("422 Unprocessable Entity", &message.to_string()),
+      Err(crate::Error::NotUtf8 { .. }) => err("400 Bad Request", "plugin source must be UTF-8"),
+      Err(message) => err("500 Internal Server Error", &message.to_string()),
+   }
+}
+
+fn save_js(name: &str, body: &[u8]) -> Result<(), crate::Error> {
+   let source = String::from_utf8(body.to_vec()).map_err(|_| {
+      crate::Error::NotUtf8 {
+         url: name.to_owned(),
+      }
+   })?;
+   crate::save_source(name, source)
+}
+
 fn plugin_route(method: &str, rest: &str, body: &[u8]) -> Reply {
    let (raw_name, action) = rest
       .split_once('/')
@@ -910,21 +954,7 @@ fn plugin_route(method: &str, rest: &str, body: &[u8]) -> Reply {
             },
          )
       },
-      ("PUT" | "POST", None) => {
-         let Ok(source) = String::from_utf8(body.to_vec()) else {
-            return err("400 Bad Request", "plugin source must be UTF-8");
-         };
-         match crate::save_source(name, source) {
-            Ok(()) => {
-               crate::refresh_settings();
-               ok_json(&Done::Installed(name))
-            },
-            Err(message @ crate::Error::PluginStart { .. }) => {
-               err("422 Unprocessable Entity", &message.to_string())
-            },
-            Err(message) => err("500 Internal Server Error", &message.to_string()),
-         }
-      },
+      ("PUT" | "POST", None) => install(name, body),
       ("DELETE", None) => {
          match crate::uninstall(name) {
             Ok(outcome) => {
